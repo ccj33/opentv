@@ -14,7 +14,12 @@ test('configured library restores originals when the second open exhausts ulimit
 test('configured library retains backups if the preference changes during single-descriptor rollback', options,
   t => exhaustDescriptors(t, 'stale'));
 
-async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale') {
+test('single-descriptor rollback stops at a short write if the unwritten bytes change', options,
+  t => exhaustDescriptors(t, 'edit'));
+test('single-descriptor rollback stops at a short write if the preference changes', options,
+  t => exhaustDescriptors(t, 'switch'));
+
+async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'edit' | 'switch') {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-emfile-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const isolatedHome = join(dir, 'home');
@@ -44,7 +49,7 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale') {
       knownRoots: [],
     };
     await writeFile(configPath, JSON.stringify(config));
-    if (mode === 'stale') await writeFile(configPath + '.next', JSON.stringify({ ...config, revision: 2 }));
+    if (mode === 'stale' || mode === 'switch') await writeFile(configPath + '.next', JSON.stringify({ ...config, revision: 2 }));
 
     const location = {
       ok: true,
@@ -60,9 +65,11 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale') {
 
     const first = join(libraryDir, 'frame.png');
     const second = join(libraryDir, 'frame-2.png');
-    const original1 = Buffer.from('library-original-1');
+    const original1 = Buffer.alloc(1024 * 1024, 1);
     const original2 = Buffer.from('library-original-2');
-    const next1 = Buffer.from('library-replacement-1');
+    const next1 = Buffer.alloc(original1.length, 2);
+    const expected = Buffer.from(next1);
+    const cut = 64 * 1024;
     const next2 = Buffer.from('library-replacement-2');
     await writeFile(first, original1);
     await writeFile(second, original2);
@@ -73,10 +80,12 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale') {
     const outputs = [next1, next2].map(buffer => ({ mimeType: 'image/png', buffer }));
     const held = [];
     let switched = false;
+    let short = false;
     const realOpen = fs.open;
     const hook = mock.method(fs, 'open', async (target, flags, ...args) => {
       if (target === second && flags === 'r+' && !held.length) {
         assert.deepEqual(await readFile(first), next1);
+        if (mode === 'edit') held.push(await realOpen(first, 'r+'));
         await assert.rejects(async () => {
           for (;;) held.push(await realOpen(first, 'r'));
         }, { code: 'EMFILE' });
@@ -86,6 +95,23 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale') {
         // Switch after the guarded open checks the preference, with no spare FD.
         await fs.rename(configPath + '.next', configPath);
         switched = true;
+      }
+      if (mode !== 'stale' && held.length && target === first && flags === 'r+') {
+        const write = handle.write.bind(handle);
+        handle.write = async (buffer, offset, length, position) => {
+          if (short) return write(buffer, offset, length, position);
+          const result = await write(buffer, offset, cut, position);
+          assert.equal(result.bytesWritten, cut);
+          original1.copy(expected, 0, 0, cut);
+          if (mode === 'edit') {
+            await held[0].write('EDIT', 70000);
+            expected.write('EDIT', 70000);
+          } else if (mode === 'switch') {
+            await fs.rename(configPath + '.next', configPath);
+          }
+          short = true;
+          return result;
+        };
       }
       return handle;
     });
@@ -104,10 +130,13 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale') {
       for (const handle of held) await handle.close();
     }
     assert.deepEqual(await readFile(second), original2);
-    if (mode === 'stale') {
-      assert.ok(switched);
+    assert.ok(mode === 'stale' ? switched : short);
+    if (mode !== 'restore') {
+      const actual = await readFile(first);
+      if (mode === 'edit') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
+      assert.equal(actual[cut], next1[cut]);
+      assert.deepEqual(actual, expected);
       assert.match(failure.message, /rollback failed.*backups/i);
-      assert.deepEqual(await readFile(first), next1);
       const stage = (await readdir(libraryDir)).find(name => name.startsWith('.opentv-media-'));
       assert.ok(stage);
       assert.deepEqual(await readFile(join(libraryDir, stage, '0.old')), original1);

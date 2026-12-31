@@ -218,7 +218,12 @@ async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, 
     if (p < en) await ckBytes(fd, buf.subarray(p, en), p);
     await g(cur);
     check();
-    await wrBytes(fd, b, p, undefined, o => ckSz(fd, big, Math.max(sz, p + o), ROLLBACK_CHANGED));
+    await wrBytes(fd, b, p, undefined, async o => {
+      const pos = p + o;
+      if (pos < en) await ckBytes(fd, buf.subarray(pos, en), pos);
+      await ckSz(fd, big, Math.max(sz, pos), ROLLBACK_CHANGED);
+      check();
+    });
     cur = await statOf(fd, big);
     if (Number(cur.size) !== Math.max(sz, p + b.length)) throw new Error(ROLLBACK_CHANGED);
   }));
