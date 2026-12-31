@@ -6,6 +6,8 @@ import { MediaNodeBusyError, VideoPendingError } from '../providers/errors.ts';
 import type { ProviderGatewayLike } from './executor.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, CanvasNodeData, NodeTake, VideoOrder, WorkflowJob } from '../../shared/types.ts';
 import { emitEvent } from '../events.ts';
+import type { ProjectAccess } from '../projects/source-access.ts';
+import { takeFingerprints } from './run-review.ts';
 import { changedSettings } from './node-status.ts';
 import { ffmpegMedia } from '../media/ffmpeg.ts';
 import { toAssetRef } from '../projects/asset-paths.ts';
@@ -84,30 +86,46 @@ export async function saveVideoOutputs(
   return { outputAssets: savedRefs, outputMetadataSource: measured ? 'file' as const : undefined };
 }
 
-export function restoredVideoPatch(data: CanvasNodeData, order: VideoOrder,
-  outputAssets: NodeTake['outputAssets'], outputMetadataSource: NodeTake['outputMetadataSource'],
-  { prior, historyOnly }: { prior?: AssetRef[]; historyOnly: boolean }): Partial<CanvasNodeData> {
-  const history = data.takeHistory ?? [];
-  const index = history.findIndex(take => take.id === order.take.id);
-  const existing = history[index];
-  outputAssets = existing?.outputAssets ?? outputAssets;
-  if (prior && outputAssets?.length === 1) outputAssets = [...prior, ...outputAssets];
-  const takeHistory = index < 0 ? [...history, { ...order.take, outputMetadataSource, outputAssets }]
-    : outputAssets === existing.outputAssets ? history : history.with(index, { ...existing, outputAssets });
-  if (historyOnly) return {
-    takeHistory, errorCode: data.errorCode, batchWarning: data.batchWarning,
-    // Older canvases implicitly select the last take before the append.
-    ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
-  };
-  const { durationSec, resolution } = order.take;
-  const stale = changedSettings(data, order.take);
-  return {
-    ...(data.durationSec === undefined && !order.compatible?.protocol.endsWith('-upscale') && durationSec !== undefined ? { durationSec } : {}),
-    ...(data.resolution === undefined && resolution !== undefined ? { resolution } : {}),
-    outputAssets,
-    takeHistory, activeTakeIndex: index < 0 ? history.length : index, lastCostUsd: order.take.costUsd,
-    videoOrderCheck: undefined, errorMessage: undefined, stale,
-    ...(!stale && { staleReason: undefined, staleSince: undefined }),
+export async function prepareRestoredVideo(store: ProjectStore, projectId: string, order: VideoOrder,
+  result: Pick<NodeTake, 'outputAssets' | 'outputMetadataSource' | 'inputFingerprint'>,
+  { prior, historyOnly }: { prior?: AssetRef[]; historyOnly: boolean }, access?: ProjectAccess) {
+  const combine = (assets?: AssetRef[]) => prior && assets?.length === 1 ? [...prior, ...assets] : assets;
+  const outputs = combine(result.outputAssets);
+  // Bind complete outputs to the dispatch snapshot, never to edits made while polling.
+  const batch = order.batch;
+  const fingerprints = !historyOnly && !result.inputFingerprint && !order.take.inputFingerprint &&
+    batch?.inputFingerprint && batch.index + 1 === batch.total && outputs?.length === batch.total
+    ? await takeFingerprints(store, projectId, batch.inputFingerprint, outputs, access)
+      // fail-open: an unreadable file disables reuse without preventing recovery.
+      .catch(() => undefined)
+    : undefined;
+  return ({ data }: CanvasNode): Partial<CanvasNodeData> => {
+    const history = data.takeHistory ?? [];
+    const index = history.findIndex(take => take.id === order.take.id);
+    const existing = history[index];
+    // Another recovery may have committed a different file while we saved ours.
+    const outputAssets = combine(existing?.outputAssets ?? result.outputAssets);
+    const verified = fingerprints && !existing?.inputFingerprint && outputs?.length === outputAssets?.length &&
+      outputs?.every((ref, i) => ref.id === outputAssets?.[i].id && ref.relativePath === outputAssets[i].relativePath &&
+        ref.sourceProjectId === outputAssets[i].sourceProjectId) ? fingerprints : undefined;
+    const takeHistory = index < 0
+      ? [...history, { ...order.take, ...verified, outputMetadataSource: result.outputMetadataSource, outputAssets }]
+      : outputAssets === existing.outputAssets && !verified ? history : history.with(index, { ...existing, ...verified, outputAssets });
+    if (historyOnly) return {
+      takeHistory, errorCode: data.errorCode, batchWarning: data.batchWarning,
+      // Older canvases implicitly select the last take before the append.
+      ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
+    };
+    const { durationSec, resolution } = order.take;
+    const stale = changedSettings(data, order.take);
+    return {
+      ...(data.durationSec === undefined && !order.compatible?.protocol.endsWith('-upscale') && durationSec !== undefined ? { durationSec } : {}),
+      ...(data.resolution === undefined && resolution !== undefined ? { resolution } : {}),
+      outputAssets,
+      takeHistory, activeTakeIndex: index < 0 ? history.length : index, lastCostUsd: order.take.costUsd,
+      videoOrderCheck: undefined, errorMessage: undefined, stale,
+      ...(!stale && { staleReason: undefined, staleSince: undefined }),
+    };
   };
 }
 

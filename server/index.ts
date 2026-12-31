@@ -85,7 +85,8 @@ import {
   inspectLocalAgent,
   saveCustomAgent,
 } from './agents/discovery.ts';
-import { clearRevertedSettings, confirmRun, reviewRun } from './workflows/run-review.ts';
+import { clearRevertedSettings } from './workflows/reverted-settings.ts';
+import { confirmRun, reviewRun } from './workflows/run-review.ts';
 import type { RunConfirmation } from '../shared/run-review.ts';
 import { type ExpectedVideoSpecs, parseWorkflowScope } from '../shared/workflow-scope.ts';
 import { validFirstTurn, type CreateSessionInput, type UpdateAgentSessionPatch } from '../shared/agent-session-utils.ts';
@@ -1114,8 +1115,7 @@ export async function createServer(
           ...(body.viewport !== undefined ? { viewport: body.viewport } : {}),
           ...(body.consistencyLock !== undefined ? { consistencyLock: body.consistencyLock } : {}),
         };
-        if (patch.nodes && body.historyRestore !== true) await clearRevertedSettings(
-          store, existing, { ...existing, ...patch }, id => canReadProject(c, id));
+        if (patch.nodes && body.historyRestore !== true) await clearRevertedSettings(store, existing, { ...existing, ...patch }, id => canReadProject(c, id));
         return { patch, meta: undefined };
       },
       { expectedRevision, preserveLipsyncConflicts: body.preserveLipsyncConflicts === true },

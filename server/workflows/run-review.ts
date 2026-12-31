@@ -1,4 +1,4 @@
-import { changedSettings, transientExecutionKeys } from './node-status.ts';
+import { transientExecutionKeys } from './node-status.ts';
 import { imageInputKey } from '../../shared/rejected-image.ts';
 import { isVideoEditOrder, workflowEditOrders } from '../../shared/video-order-inputs.ts';
 import { fluxVideo, type VideoUpscaleReview } from '../../shared/video-upscale.ts';
@@ -111,36 +111,6 @@ export async function takeFingerprints(store: ProjectStore, projectId: string, i
     inputFingerprint: inputs ? digest([inputs, files]) : undefined,
     outputDigest: digest(files.map((file, index) => [assets[index].kind, file[2]])),
   };
-}
-
-// A reverted setting is only sufficient when the rest of the request and the
-// selected files still match. Never download template media during autosave.
-export async function clearRevertedSettings(store: ProjectStore, existing: CanvasDocument, canvas: CanvasDocument,
-  access: ProjectAccess) {
-  if (!store.mediaBatches) return;
-  const prior = new Map(existing.nodes.map(node => [node.id, node.data]));
-  for (const node of canvas.nodes) {
-    const data = node.data;
-    const previous = prior.get(node.id);
-    if (!data.stale || !previous?.stale || data.status !== 'completed' ||
-        (node.type !== 'image' && node.type !== 'video') || data.referenceLinks?.length) continue;
-    const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
-    if (!take?.inputFingerprint || !data.outputAssets?.length ||
-        take.id !== data.takeHistory?.at(data.activeTakeIndex ?? -1)?.id ||
-        !changedSettings(previous, take) || changedSettings(data, take)) continue;
-    try {
-      const project = await store.getProject(canvas.projectId);
-      const sources = new Set(canvas.edges.filter(edge => edge.target === node.id).map(edge => edge.source));
-      if (canvas.nodes.some(source => sources.has(source.id) && source.data.outputAssets?.some(isTemplateMedia))) continue;
-      const snapshot = await captureRunInputs(store, project, canvas, node, access);
-      const result = await takeFingerprints(store, project.id, fingerprint(snapshot), data.outputAssets, access);
-      if (result.inputFingerprint === take.inputFingerprint) {
-        node.data = { ...data, stale: false, staleReason: undefined, staleSince: undefined };
-      }
-    } catch {
-      // fail-open: Missing media cannot establish reuse. Keep the warning and allow the save.
-    }
-  }
 }
 
 export async function prepareTakeHistory(store: ProjectStore, projectId: string, take: NodeTake, comparison: CanvasNode,

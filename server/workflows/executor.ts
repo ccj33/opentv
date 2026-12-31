@@ -1759,7 +1759,7 @@ export class WorkflowExecutor {
     const projectId = project.id;
     const receipt = new ExecutionReceipt(project.rootDir, canvasId, nodeId);
     const currentOrder = outstandingVideoOrder(project, canvasId, nodeId)?.id === order.id;
-    const { loadVideoResult, saveVideoOutputs, restoredVideoPatch, deliveredVideoTake, recordVideoOrder, videoRecovery } = await import('./media-batches.ts');
+    const { loadVideoResult, saveVideoOutputs, prepareRestoredVideo, deliveredVideoTake, recordVideoOrder, videoRecovery } = await import('./media-batches.ts');
     const { buffer, attached, failureMessage } = await loadVideoResult(this.store, projectId, order,
       this.providers.recoverVideo.bind(this.providers), this.jobs.get(order.jobId ?? order.id)?.videoTask, !!workflow?.manual, signal, workflow?.locale);
     if (!buffer && order.status === 'failed' && currentOrder) return { ...await restoreOrderFailure(this.store, project, order,
@@ -1774,12 +1774,12 @@ export class WorkflowExecutor {
     let canvas = current;
     const index = history.findIndex(take => take.id === order.take.id);
     if (index < 0 || (attached && !order.supersededBy)) {
-      const { outputAssets, outputMetadataSource } = attached ?? await saveVideoOutputs(this.store, projectId, canvasId, nodeId, order.take,
+      const result = attached ?? await saveVideoOutputs(this.store, projectId, canvasId, nodeId, order.take,
         [{ buffer: buffer!, mimeType: 'video/mp4' }]);
       const recovery = videoRecovery(project, order, node, this.store.mediaBatches);
+      const patch = await prepareRestoredVideo(this.store, projectId, order, result, recovery, canAccessProject);
       canvas = await this.setNodeStatus(projectId, canvasId, nodeId,
-        recovery.historyOnly ? existing => existing.data.status ?? 'idle' : 'completed',
-        existing => restoredVideoPatch(existing.data, order, outputAssets, outputMetadataSource, recovery), undefined, revision);
+        recovery.historyOnly ? existing => existing.data.status ?? 'idle' : 'completed', patch, undefined, revision);
       if (!recovery.historyOnly) canvas = (await this.propagateDownstreamStale(projectId, canvas, nodeId, '上游视频已更新', revision)).canvas;
       emitEvent({ type: 'canvas:updated', projectId, canvasId, payload: { canvas } });
     }

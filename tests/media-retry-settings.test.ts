@@ -1,7 +1,102 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { takeFingerprints } from '../server/workflows/run-review.ts';
 import { setup } from './fixtures/media-retry.ts';
 import { loadCanvasStore } from './helpers/canvas-store.ts';
+
+async function openEditor(t: TestContext, f: Awaited<ReturnType<typeof setup>>) {
+  const [id, cid] = f.args;
+  const { useAppStore, canvasSaves } = await loadCanvasStore(t);
+  const send = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (input: string, init?: RequestInit) =>
+    typeof input === 'string' && input.startsWith('/api/') ? f.app.request(input, init) : send(input, init));
+  const key = id + ':' + cid;
+  const reopen = async () => {
+    const canvas = await f.store.getCanvas(id, cid);
+    useAppStore.setState({ canvases: { [key]: canvas } });
+    return canvas;
+  };
+  await reopen();
+  useAppStore.setState({
+    activeProjectId: id, activeCanvasId: cid, pushToast: () => {},
+    bootstrapped: true, modelsLoaded: true, modelsStatus: 'ready',
+    projects: [await f.store.getProject(id)], accountStatus: await f.studio.providers.getAccountStatus(),
+    models: (await f.studio.providers.listModelsWithWarnings()).models,
+    providers: await f.studio.providers.listProviders(), requestConfirmation: async () => true,
+    refreshProjects: async () => {}, refreshProjectAssets: async () => {},
+  });
+  return { editor: useAppStore.getState(), canvasSaves, reopen };
+}
+
+for (const revertImage of [false, true]) {
+  test('reverting duration with a ' + (revertImage ? 'reverted' : 'stale') + ' upstream image', async t => {
+    const f = await setup(t, 'video', 1);
+    const [id, cid, shot] = f.args;
+    const { nodes } = await f.store.getCanvas(id, cid);
+    nodes[0].data.mode = 'image-to-video';
+    nodes.push({ id: 'image', type: 'image', position: { x: 0, y: 0 },
+      data: { label: 'Image', status: 'idle', nodeType: 'image', model: 'opendesign:nano-banana-3',
+        providerId: 'opendesign-account', prompt: 'frame', mode: 'text-to-image', resolution: '1K', batchCount: 1 } });
+    await f.store.updateCanvas(id, cid, { nodes, edges: [{ id: 'link', source: 'image', target: shot }] });
+    await f.studio.executor.runWorkflow(id, cid, { all: true });
+    assert.equal(f.keys().length, 2);
+    const { editor, canvasSaves, reopen } = await openEditor(t, f);
+    const original = await reopen();
+    editor.updateNode('image', { resolution: '2K' }, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    editor.updateNode(shot, { durationSec: 10 }, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    editor.updateNode(shot, { durationSec: 5 }, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    const edited = await reopen();
+    assert.equal(edited.nodes[0].data.stale, true);
+    if (revertImage) {
+      editor.updateNode('image', { resolution: '1K' }, true, true);
+      assert.ok(await canvasSaves.flushAll());
+      await reopen();
+    }
+    await editor.runStaleNodes();
+    assert.equal(f.keys().length, revertImage ? 2 : 4);
+    const completed = await reopen();
+    for (const [i, node] of completed.nodes.entries()) {
+      assert.equal(node.data.stale, false);
+      assert.equal(node.data.takeHistory?.length, revertImage ? 1 : 2);
+      assert.deepEqual(node.data.takeHistory?.[0], original.nodes[i].data.takeHistory?.[0]);
+    }
+    if (!revertImage) {
+      assert.equal(JSON.parse(f.state.requests[2].body).output.resolution, '2K');
+      assert.equal(JSON.parse(f.state.requests[3].body).duration, 5);
+    }
+  });
+}
+
+test('reverting a pending duration edit reuses the recovered video after reopening', async t => {
+  const f = await setup(t, 'video', 1);
+  const [id, , shot] = f.args;
+  f.state.pollFailure = { status: 401, body: {} };
+  assert.ok(!(await f.submit()).ok);
+  f.state.pollFailure = undefined;
+  const order = (await f.store.getProject(id)).videoOrders![0];
+  const { editor, canvasSaves, reopen } = await openEditor(t, f);
+  editor.updateNode(shot, { durationSec: 10 }, true, true);
+  assert.ok(await canvasSaves.flushAll());
+  await f.reopen().recoverVideoOrder(id, order.id);
+  const recovered = (await reopen()).nodes[0].data;
+  assert.partialDeepStrictEqual(recovered, { durationSec: 10, stale: true });
+  assert.equal(recovered.takeHistory?.[0].durationSec, 5);
+  assert.ok(order.batch?.inputFingerprint);
+  const fingerprints = await takeFingerprints(f.store, id, order.batch.inputFingerprint, recovered.outputAssets!, undefined);
+  assert.partialDeepStrictEqual(recovered.takeHistory![0], fingerprints);
+  editor.updateNode(shot, { durationSec: 5 }, true, true);
+  assert.ok(await canvasSaves.flushAll());
+  await reopen();
+  await editor.runStaleNodes();
+  assert.equal(f.keys().length, 1);
+  const completed = (await reopen()).nodes[0].data;
+  assert.equal(completed.stale, false);
+  assert.equal(completed.takeHistory?.length, 1);
+  assert.deepEqual(completed.takeHistory, recovered.takeHistory);
+});
 
 for (const [kind, field, before, after] of [
   ['image', 'resolution', '1K', '2K'],
@@ -31,21 +126,8 @@ for (const [kind, field, before, after] of [
       assert.equal(original.nodes[0].data.batchCount, undefined);
       assert.equal(original.nodes[0].data.outputAssets?.length, 2);
     }
-    const { useAppStore, canvasSaves } = await loadCanvasStore(t);
-    const send = globalThis.fetch;
-    t.mock.method(globalThis, 'fetch', (input: string, init?: RequestInit) =>
-      typeof input === 'string' && input.startsWith('/api/') ? f.app.request(input, init) : send(input, init));
-    const key = id + ':' + cid;
+    const { editor, canvasSaves, reopen } = await openEditor(t, f);
     const headers = { 'content-type': 'application/json' };
-    useAppStore.setState({
-      activeProjectId: id, activeCanvasId: cid, canvases: { [key]: original }, pushToast: () => {},
-      bootstrapped: true, modelsLoaded: true, modelsStatus: 'ready',
-      projects: [await f.store.getProject(id)], accountStatus: await f.studio.providers.getAccountStatus(),
-      models: (await f.studio.providers.listModelsWithWarnings()).models,
-      providers: await f.studio.providers.listProviders(), requestConfirmation: async () => true,
-      refreshProjects: async () => {}, refreshProjectAssets: async () => {},
-    });
-    const editor = useAppStore.getState();
     editor.updateNode(shot, { [field]: after }, true, true);
     assert.ok(await canvasSaves.flushAll());
     assert.equal((await read()).nodes[0].data.stale, true);
@@ -64,11 +146,10 @@ for (const [kind, field, before, after] of [
     const saved = await f.app.request(url, { method: 'PUT', headers,
       body: JSON.stringify({ nodes, expectedRevision: edited.revision }) });
     assert.equal(saved.status, 200, await saved.text());
-    const reopened = await read();
+    const reopened = await reopen();
     assert.equal(f.keys().length, 1);
     assert.deepEqual(reopened.nodes[0].data.takeHistory, original.nodes[0].data.takeHistory);
     assert.partialDeepStrictEqual(reopened.nodes[0].data, { stale: true, staleReason, staleSince, [field]: after });
-    useAppStore.setState({ canvases: { [key]: reopened } });
     await editor.runStaleNodes();
     assert.equal(f.keys().length, 2);
     const body = JSON.parse(f.state.requests[1].body);
