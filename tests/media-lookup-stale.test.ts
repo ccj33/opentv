@@ -52,6 +52,7 @@ for (const kind of ['image', 'video'] as const) {
       const edges = sources.map((source, i) => ({ id: source.id, source: source.id, target: sources[i + 1]?.id ?? target }));
       await f.store.updateCanvas(id, cid, { nodes, edges });
       await reload();
+      const initial = state.getActiveCanvas();
       state.updateNode(sources[0].id, patch, true, true);
       assert.ok(await canvasSaves.flushAll());
       const edited = await read();
@@ -98,6 +99,20 @@ for (const kind of ['image', 'video'] as const) {
         assert.equal(recovery.status, 200, await recovery.text());
         beforeUndo = await reload();
         assert.equal(beforeUndo.takeHistory!.at(-1)?.id, f.takeId);
+        // The lookup started before recovery appended a take. Its save also carries a new prompt.
+        const recovered = await read();
+        const clean = structuredClone(initial.nodes);
+        Object.assign(clean[0].data, { status: 'running', stale: false });
+        assert.equal(f.reopen().mergeClientCanvasNodes(recovered, clean, false, edges)[0].data.stale, false);
+        edited.nodes[0].data.prompt = 'concurrent edit';
+        const late = await f.app.request(url, { method: 'PUT', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ nodes: edited.nodes, edges, expectedRevision: recovered.revision }) });
+        assert.equal(late.status, 200, await late.text());
+        const reopened = await reload();
+        assert.partialDeepStrictEqual(reopened, { stale, staleReason, staleSince, prompt: 'concurrent edit' });
+        assert.deepEqual(reopened.takeHistory, beforeUndo.takeHistory);
+        await state.runStaleNodes();
+        assert.ok(runs.pop()?.includes(target));
       }
       state.undo();
       assert.ok(await canvasSaves.flushAll());
@@ -158,6 +173,7 @@ for (const kind of ['image', 'video'] as const) {
 
 for (const kind of ['image', 'video'] as const) for (const [client, count] of [
   ['legacy', 1], ['legacy', 2], ['draft', 1], ['draft', 2],
+  ['shared save', 1], ['shared save', 2], ['draft shared save', 1], ['draft shared save', 2],
   ['one save', 1], ['draft after one save', 2], ['redo', 2], ['unfinished image', 1],
 ] as const) {
   test(kind + ' combined Undo via ' + client + ' with batch size ' + count, async t => {
@@ -169,9 +185,12 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
     nodes.push({ id: 'text', type: 'text', position: nodes[0].position,
       data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
     const indirect = client === 'unfinished image';
-    if (indirect) nodes.push({ id: 'empty', type: 'image', position: nodes[0].position,
+    const shared = client.endsWith('shared save');
+    if (shared) nodes.push({ ...nodes[1], id: 'second' });
+    if (indirect || shared) nodes.push({ id: 'empty', type: 'image', position: nodes[0].position,
       data: { nodeType: 'image', label: 'Empty', status: 'idle' } });
-    await f.store.updateCanvas(projectId, canvasId, { nodes });
+    const edges = shared ? [{ id: 'input', source: 'text', target: 'empty' }] : [];
+    await f.store.updateCanvas(projectId, canvasId, { nodes, edges });
     const generated = await f.submit();
     assert.equal(generated.status, 200, await generated.text());
     const original = await read();
@@ -200,28 +219,31 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
       },
     });
     const state = useAppStore.getState();
-    const separate = client === 'legacy' || client === 'draft';
+    const separate = shared || client === 'legacy' || client === 'draft';
     if (indirect) {
       state.connectNodes('empty', nodeId);
       state.connectNodes('text', 'empty');
     } else {
-      state.connectNodes('text', nodeId);
+      if (shared) state.connectNodes('empty', nodeId);
+      state.connectNodes(shared ? 'second' : 'text', nodeId);
       if (separate) assert.ok(await canvasSaves.flushAll());
-      state.deleteElements([], [state.getActiveCanvas().edges[0].id]);
+      state.deleteElements([], [state.getActiveCanvas().edges.at(-1).id]);
     }
     assert.ok(await canvasSaves.flushAll());
     const edited = await read();
     assert.equal(edited.nodes[0].data.stale, true);
-    const restoredEdges = indirect ? edited.edges.slice(0, 1) : original.edges;
+    const restoredEdges = indirect ? edited.edges.slice(0, 1) : edited.edges;
     if (indirect) {
       const lookup = structuredClone(edited.nodes);
       Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
       const saved = f.reopen().mergeClientCanvasNodes(edited, lookup, false, edited.edges);
       assert.partialDeepStrictEqual(saved[0].data, edited.nodes[0].data);
+    } else if (shared) {
+      assert.deepEqual(edited.edges.map(edge => edge.source), ['text', 'empty']);
     } else {
       assert.deepEqual(edited.edges, original.edges);
     }
-    const draft = client === 'draft' || client === 'draft after one save';
+    const draft = client.startsWith('draft');
     if (draft) useAppStore.setState({ saveCanvas: async () => {} });
     state.undo();
     if (!indirect) state.undo();

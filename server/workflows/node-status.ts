@@ -18,11 +18,15 @@ function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) 
 
 // Compare only the selected node and its populated upstream inputs. Keep
 // this transient history marker separate from the provider's run fingerprint.
-function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[]) {
+function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], connections?: (target: string) => CanvasEdge[]) {
   const byId = new Map(nodes.map(node => [node.id, node]));
   let incoming: Map<string, CanvasEdge[]> | undefined;
-  function digest(id: string) {
+  function links(target: string) {
     incoming ??= Map.groupBy(edges, edge => edge.target);
+    return incoming.get(target) ?? [];
+  }
+  const routing = connections ?? links;
+  function digest(id: string) {
     const inputs: unknown[] = [];
     const ids = new Set([id]);
     for (const target of ids) {
@@ -31,22 +35,27 @@ function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[]) {
       if (target === id || hasConnectionContent(data)) {
         inputs.push([target, ...STALE_TRIGGER_KEYS.map(key => data[key])]);
       }
-      for (const edge of incoming.get(target) ?? []) {
+      for (const edge of links(target)) {
         const source = byId.get(edge.source);
-        if (!source) continue;
+        if (!source || !hasConnectionContent(source.data)) continue;
         ids.add(edge.source);
-        if (!hasConnectionContent(source.data)) continue;
         inputs.push([edge.id, edge.source, target, edge.sourceHandle, edge.targetHandle]);
+      }
+      // Connecting an unfinished source is clean. Follow the incoming canvas's
+      // empty links in both snapshots so only edits behind them count.
+      for (const edge of routing(target)) {
+        const source = byId.get(edge.source);
+        if (source && !hasConnectionContent(source.data)) ids.add(edge.source);
       }
     }
     return hash('sha256', JSON.stringify(inputs));
   }
-  return { byId, digest };
+  return { byId, digest, links };
 }
 
 export function orderSaveContext(existing: CanvasDocument, nodes: CanvasNode[], edges?: CanvasEdge[]) {
-  const before = orderInputs(existing.nodes, existing.edges);
   const after = orderInputs(nodes, edges ?? existing.edges);
+  const before = orderInputs(existing.nodes, existing.edges, after.links);
   return { edges, existingById: before.byId, before: before.digest, after: after.digest };
 }
 
@@ -71,10 +80,14 @@ export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData,
     // A full save can include both a connect and disconnect before legacy Undo.
     let base = stale ? previous.staleBaseInputs : undefined;
     let keep = stale && !data.stale && !historyRestore;
-    if (context && ((keep && !orderChanged) || (!stale && data.stale))) {
+    if (context && keep) {
+      // A lookup may change status or lag behind recovered history while
+      // carrying edits. Returning to the clean inputs still proves Undo.
+      const after = context.after(id);
+      keep = after !== base && (orderChanged || !!restored || context.before(id) === after);
+    } else if (context && !stale && data.stale) {
       const before = context.before(id);
-      if (keep) keep = before !== base && before === context.after(id);
-      else if (context.edges || before !== context.after(id)) base = before;
+      if (context.edges || before !== context.after(id)) base = before;
     }
     order = { status, errorMessage, errorCode,
       staleBaseInputs: data.stale || keep ? base : undefined,

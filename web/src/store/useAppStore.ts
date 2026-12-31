@@ -294,24 +294,6 @@ function isFieldEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
-function patchChangesStaleKeys(
-  prevData: CanvasNodeData,
-  patch: Partial<CanvasNodeData>,
-): { changed: boolean; isInputEdit: boolean } {
-  let changed = false;
-  let isInputEdit = false;
-  for (const key of STALE_TRIGGER_KEYS) {
-    if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
-    if (!isFieldEqual(prevData[key], patch[key])) {
-      changed = true;
-      if (key !== 'outputAssets' && key !== 'outputText') {
-        isInputEdit = true;
-      }
-    }
-  }
-  return { changed, isInputEdit };
-}
-
 function isSameAgentMessage(a: AgentMessage, b: AgentMessage): boolean {
   if (a === b) return true;
   if (
@@ -2574,17 +2556,13 @@ function createAppStore(
     }
 
     const patchKeys = Object.keys(dataPatch) as Array<keyof CanvasNodeData>;
-    const anyChanged = patchKeys.some((k) => !isFieldEqual(existingNode.data[k], dataPatch[k]));
-    if (!anyChanged) return;
+    const changed = patchKeys.filter(k => !isFieldEqual(existingNode.data[k], dataPatch[k]));
+    if (!changed.length) return;
     if (recordHistory) get().pushHistorySnapshot();
 
-    const { changed: staleChanged, isInputEdit } = patchChangesStaleKeys(
-      existingNode.data,
-      dataPatch,
-    );
-    const modeChanged =
-      Object.prototype.hasOwnProperty.call(dataPatch, 'mode') &&
-      existingNode.data.mode !== dataPatch.mode;
+    const triggers = changed.filter(k => STALE_TRIGGER_KEYS.includes(k));
+    const isInputEdit = triggers.some(k => k !== 'outputAssets' && k !== 'outputText');
+    const modeChanged = changed.includes('mode');
 
     const nowIso = new Date().toISOString();
     const selfReason = locale === 'zh-CN' ? '参数已修改' : 'Parameters changed';
@@ -2592,8 +2570,8 @@ function createAppStore(
       persist &&
       isInputEdit &&
       existingNode.data.status === 'completed' &&
-      !Object.prototype.hasOwnProperty.call(dataPatch, 'stale') &&
-      !Object.prototype.hasOwnProperty.call(dataPatch, 'status');
+      !Object.hasOwn(dataPatch, 'stale') &&
+      !Object.hasOwn(dataPatch, 'status');
 
     let nextNodes = current.nodes.map((n) => {
       if (n.id !== nodeId) return n;
@@ -2622,7 +2600,7 @@ function createAppStore(
       removedIncompatible = reconciled.removedCount;
     }
 
-    if (persist && staleChanged && (hasConnectionContent(existingNode.data) ||
+    if (persist && triggers.length && (hasConnectionContent(existingNode.data) ||
         hasConnectionContent({ ...existingNode.data, ...dataPatch }))) {
       const sourceLabel = existingNode.data.label || nodeId;
       const marked = markDownstreamStale(
