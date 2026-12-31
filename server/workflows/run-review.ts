@@ -205,6 +205,11 @@ function hasTemplateSource(canvas: CanvasDocument, nodeId: string) {
   return canvas.nodes.some(node => sources.has(node.id) && node.data.outputAssets?.some(isTemplateMedia));
 }
 
+function reusableTake({ takeHistory: takes, activeTakeIndex }: CanvasNode['data']) {
+  const take = takes?.[activeTakeIndex ?? takes.length - 1];
+  return take?.inputFingerprint && !take.draftFingerprintOnly ? take : undefined;
+}
+
 export async function clearRevertedStale(
   store: ProjectStore,
   projectId: string,
@@ -214,15 +219,15 @@ export async function clearRevertedStale(
 ): Promise<CanvasNode[]> {
   const candidates = new Map<string, { index: number; take: NodeTake; assets: AssetRef[] }>();
   for (const [index, node] of canvas.nodes.entries()) {
-    if (!node.data.stale || node.data.status !== 'completed' || !['image', 'video'].includes(node.type)) continue;
-    if (!isRevertibleStaleReason(node.data.staleReason)) continue;
-    if (node.data.referenceLinks?.length || hasTemplateSource(canvas, node.id)) continue;
-    const takes = node.data.takeHistory ?? [];
-    const take = takes[node.data.activeTakeIndex ?? takes.length - 1];
-    const assets = node.data.outputAssets;
-    if (!take?.inputFingerprint || !assets?.length) continue;
-    if ((node.data.model && take.modelId !== node.data.model) ||
-        (node.data.providerId && take.providerId !== node.data.providerId)) continue;
+    const { data } = node;
+    if (!data.stale || data.status !== 'completed' || !['image', 'video'].includes(node.type)) continue;
+    if (!isRevertibleStaleReason(data.staleReason)) continue;
+    if (data.referenceLinks?.length || hasTemplateSource(canvas, node.id)) continue;
+    const take = reusableTake(data);
+    const assets = data.outputAssets;
+    if (!take || !assets?.length) continue;
+    if ((data.model && take.modelId !== data.model) ||
+        (data.providerId && take.providerId !== data.providerId)) continue;
     candidates.set(node.id, { index, take, assets });
   }
   if (!candidates.size) return canvas.nodes;
@@ -347,15 +352,15 @@ export async function reviewRun(store: ProjectStore, projectId: string, canvasId
   const verified = new Map<string, string>();
   for (const [i, node] of nodes.entries()) {
     if (recovering.has(node.id)) continue;
-    const takes = node.data.takeHistory ?? [];
-    const take = takes[node.data.activeTakeIndex ?? takes.length - 1];
-    const assets = node.data.outputAssets;
+    const { data } = node;
+    const take = reusableTake(data);
+    const assets = data.outputAssets;
     // An unchanged external URL can serve different media without changing the input fingerprint.
-    if (node.data.referenceLinks?.length && referenceProtocol(reviewModel(node, models)?.compatible?.protocol)) continue;
+    if (data.referenceLinks?.length && referenceProtocol(reviewModel(node, models)?.compatible?.protocol)) continue;
     const canReuseUpscale = rows[i].state === 'confirm' && ('all' in scope || targets.size > 1);
-    if ((rows[i].state !== 'run' && !canReuseUpscale) || node.data.stale || node.data.status !== 'completed' ||
-        !take?.inputFingerprint || !assets?.length || !['image', 'video'].includes(node.type) ||
-        take.modelId !== node.data.model || (node.data.providerId && take.providerId !== node.data.providerId)) continue;
+    if ((rows[i].state !== 'run' && !canReuseUpscale) || data.stale || data.status !== 'completed' ||
+        !take || !assets?.length || !['image', 'video'].includes(node.type) ||
+        take.modelId !== data.model || (data.providerId && take.providerId !== data.providerId)) continue;
     try {
       const snapshot = await captureRunInputs(store, project, canvas, node, canAccessProject, undefined, reviewModel(node, models));
       const input = fingerprint(snapshot);

@@ -38,7 +38,7 @@ export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData,
   if (selected) {
     // Even a settled lookup can clear the warning while keeping an edited spec.
     const lookup = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode || restored ||
-      changedSettings(data, selected);
+      (!selected.draftFingerprintOnly && changedSettings(data, selected));
     return { ...incoming, data: { ...data, status, errorMessage, errorCode, batchWarning, videoOrderCheck,
       ...(previous.stale && !data.stale && !historyRestore && lookup && {
         stale: true, staleReason: previous.staleReason, staleSince: previous.staleSince,

@@ -4,6 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import timers from 'node:timers/promises';
+import { retainOrderState } from '../server/workflows/node-status.ts';
 import { takeFingerprints } from '../server/workflows/run-review.ts';
 import { setup } from './fixtures/media-retry.ts';
 import { loadCanvasStore } from './helpers/canvas-store.ts';
@@ -129,6 +130,17 @@ for (const [setting, initial, edit, revert] of [
   });
 }
 
+async function recoveryStore(t: TestContext) {
+  // Share the renderer across cases, but give each order its own mock gateway and project.
+  const store = await loadCanvasStore(t);
+  const delay = timers.setTimeout;
+  const mock = t.mock.method(timers, 'setTimeout', (ms: number, value: unknown, options: object) =>
+    delay(ms === 2500 ? 0 : ms, value, options));
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  return store;
+}
+
 const dispatched = { resolution: '720p', durationSec: 5 };
 for (const [scenario, initial, edit] of [
   ['omitted resolution', { resolution: undefined, durationSec: 5 }, { durationSec: 10 }],
@@ -138,14 +150,7 @@ for (const [scenario, initial, edit] of [
   ['substituted', { resolution: '4K', durationSec: 8 }, { resolution: '1080p', durationSec: 10 }],
 ] as const) {
   test(`recover video with ${scenario} settings`, async t => {
-    // Share the renderer across cases, but give each order its own mock gateway and project.
-    const store = await loadCanvasStore(t);
-    const delay = timers.setTimeout;
-    const mock = t.mock.method(timers, 'setTimeout', (ms: number, value: unknown, options: object) =>
-      delay(ms === 2500 ? 0 : ms, value, options));
-    syncBuiltinESMExports();
-    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
-
+    const store = await recoveryStore(t);
     const targets = [
       ['dispatch', dispatched, false],
       ['draft', initial, scenario !== 'explicit'],
@@ -199,28 +204,50 @@ for (const [scenario, initial, edit] of [
   });
 }
 
-for (const inputKey of [undefined, 'unreadable']) {
-  test(`legacy recovery retains the draft fingerprint with ${inputKey ?? 'missing'} input key`, async t => {
-    const f = await setup(t, 'video', 1);
-    const [id, , shot] = f.args;
-    const draft = { resolution: '4K', durationSec: 8 };
-    await f.store.updateNode(...f.args, { data: draft });
-    const order = await interruptVideo(f, 1, true);
-    const project = await f.store.getProject(id);
-    project.videoOrders![0].inputKey = inputKey;
-    await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
-    const { editor, canvasSaves, reopen } = await openEditor(t, f);
-    editor.updateNode(shot, { resolution: '1080p', durationSec: 10 }, true, true);
-    assert.ok(await canvasSaves.flushAll());
-    await f.reopen().recoverVideoOrder(id, order.id);
-    await reopen();
-    editor.updateNode(shot, draft, true, true);
-    assert.ok(await canvasSaves.flushAll());
-    await reopen();
-    await editor.runStaleNodes();
-    assert.deepEqual([f.keys().length, (await reopen()).nodes[0].data.takeHistory?.length], [1, 1]);
-  });
-}
+test('legacy recovery with unverifiable settings', async t => {
+  const store = await recoveryStore(t);
+  const draft = { resolution: '4K', durationSec: 8 };
+  for (const [scenario, temporary] of [
+    ['missing key', {}], ['unreadable key', {}], ['rename', { label: 'Temporary' }],
+    ['prompt', { prompt: 'Temporary' }], ['seed', { seed: 123 }],
+  ] as const) {
+    for (const count of [1, 2, 4]) {
+      for (const [target, settings] of [
+        ['dispatch', dispatched], ['draft', draft], ['neither', { resolution: '1080p', durationSec: 4 }],
+      ] as const) {
+        await t.test(`${scenario}, ${count} outputs to ${target}`, async child => {
+          const f = await setup(child, 'video', count);
+          const [id, , shot] = f.args;
+          await f.store.updateNode(...f.args, { data: draft });
+          const order = await interruptVideo(f, count, true);
+          assert.partialDeepStrictEqual(order.take, dispatched);
+          if (scenario === 'missing key' || scenario === 'unreadable key') {
+            const project = await f.store.getProject(id);
+            project.videoOrders!.at(-1)!.inputKey = scenario === 'missing key' ? undefined : 'unreadable';
+            await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
+          }
+          const { editor, canvasSaves, reopen } = await openEditor(child, f, store);
+          editor.updateNode(shot, { resolution: '1080p', durationSec: 10, ...temporary }, true, true);
+          assert.ok(await canvasSaves.flushAll());
+          await f.reopen().recoverVideoOrder(id, order.id);
+          const recovered = (await reopen()).nodes[0].data;
+          assert.partialDeepStrictEqual(recovered, { ...dispatched, stale: false });
+          editor.updateNode(shot, { ...settings, label: 'Shot', prompt: 'original', seed: undefined }, true, true);
+          assert.ok(await canvasSaves.flushAll());
+          // On main, restoring a prompt or seed is itself a generation edit. Renaming is not.
+          const reuse = target === 'dispatch' && scenario !== 'prompt' && scenario !== 'seed';
+          assert.equal((await reopen()).nodes[0].data.stale, !reuse);
+          assert.equal(f.keys().length, count);
+          await editor.runStaleNodes();
+          const completed = (await reopen()).nodes[0].data;
+          const expected = reuse ? count : count * 2;
+          assert.deepEqual([f.keys().length, completed.takeHistory?.length], [expected, expected]);
+          assert.partialDeepStrictEqual(completed.takeHistory?.slice(0, count), recovered.takeHistory);
+        });
+      }
+    }
+  }
+});
 
 test('legacy video recovery does not bind an edited prompt to the submitted take', async t => {
   const f = await setup(t, 'video', 1);
@@ -229,9 +256,15 @@ test('legacy video recovery does not bind an edited prompt to the submitted take
   const order = await interruptVideo(f, 1, true);
   await f.store.updateNode(...f.args, { data: { prompt: 'edited' } });
   await f.reopen().recoverVideoOrder(id, order.id);
-  const data = (await f.store.getCanvas(id, cid)).nodes[0].data;
+  const node = (await f.store.getCanvas(id, cid)).nodes[0];
+  const { data } = node;
   const expected = await takeFingerprints(f.store, id, order.batch!.inputFingerprint, data.outputAssets!, undefined);
   assert.partialDeepStrictEqual(data.takeHistory![0], expected);
+
+  // A settled lookup must not protect a settings warning based only on the draft.
+  const edited = { ...data, durationSec: 10, stale: true };
+  const lookup = { ...node, data: { ...edited, stale: false } };
+  assert.equal(retainOrderState(lookup, edited, true).data.stale, false);
 });
 
 for (const quick of [true, false]) {

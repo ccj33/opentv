@@ -88,8 +88,10 @@ export async function saveVideoOutputs(
 
 async function recoveredInput(store: ProjectStore, projectId: string, order: VideoOrder,
   batch: NonNullable<VideoOrder['batch']>, access?: ProjectAccess) {
-  const stored = batch.submittedFingerprint ?? batch.inputFingerprint;
   const requested = requestedVideoSettings(order);
+  // An unchanged spec needs no substitution, even if an edit changed the draft's key order.
+  const stored = batch.submittedFingerprint ?? (requested && requested.durationSec === order.take.durationSec &&
+    requested.resolution === order.take.resolution?.trim().toLowerCase() ? batch.inputFingerprint : undefined);
   if (batch.submittedFingerprint && requested?.resolution !== '') return stored;
   try {
     const project = await store.getProject(projectId);
@@ -127,12 +129,15 @@ export async function prepareRestoredVideo(store: ProjectStore, projectId: strin
   const outputs = combine(result.outputAssets);
   // Bind complete outputs to the dispatch snapshot, never to edits made while polling.
   const batch = order.batch;
-  const fingerprints = !historyOnly && !result.inputFingerprint && !order.take.inputFingerprint &&
-    batch?.inputFingerprint && batch.index + 1 === batch.total && outputs?.length === batch.total
-    ? await takeFingerprints(store, projectId, await recoveredInput(store, projectId, order, batch, access), outputs, access)
+  let fingerprints: Pick<NodeTake, 'inputFingerprint' | 'outputDigest' | 'draftFingerprintOnly'> | undefined;
+  if (!historyOnly && !result.inputFingerprint && !order.take.inputFingerprint &&
+      batch?.inputFingerprint && batch.index + 1 === batch.total && outputs?.length === batch.total) {
+    const submitted = await recoveredInput(store, projectId, order, batch, access);
+    fingerprints = await takeFingerprints(store, projectId, submitted ?? batch.inputFingerprint, outputs, access)
       // fail-open: an unreadable file disables reuse without preventing recovery.
-      .catch(() => undefined)
-    : undefined;
+      .catch(() => undefined);
+    if (!submitted) fingerprints = { ...fingerprints, draftFingerprintOnly: true };
+  }
   const requested = requestedVideoSettings(order);
   return ({ data }: CanvasNode): Partial<CanvasNodeData> => {
     const history = data.takeHistory ?? [];
@@ -151,13 +156,15 @@ export async function prepareRestoredVideo(store: ProjectStore, projectId: strin
       // Older canvases implicitly select the last take before the append.
       ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
     };
+    // Without a verified submission, restore the recorded take as older clients did.
+    const draftOnly = takeHistory.at(index)?.draftFingerprintOnly;
     const { durationSec, resolution } = order.take;
     const settings: Pick<CanvasNodeData, 'durationSec' | 'resolution'> = {};
     if (durationSec !== undefined && !order.compatible?.protocol.endsWith('-upscale') &&
-        (data.durationSec === undefined || data.durationSec === requested?.durationSec)) settings.durationSec = durationSec;
-    if (resolution !== undefined && (data.resolution === undefined ||
+        (draftOnly || data.durationSec === undefined || data.durationSec === requested?.durationSec)) settings.durationSec = durationSec;
+    if (resolution !== undefined && (draftOnly || data.resolution === undefined ||
         data.resolution.trim().toLowerCase() === requested?.resolution)) settings.resolution = resolution;
-    const stale = changedSettings({ ...data, ...settings }, order.take);
+    const stale = !draftOnly && changedSettings({ ...data, ...settings }, order.take);
     return {
       ...settings,
       outputAssets,

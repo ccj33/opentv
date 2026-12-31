@@ -129,6 +129,8 @@ export interface NodeTake {
   providerId?: string;
   voiceId?: string;
   inputFingerprint?: string;
+  /** Legacy video recovery could verify only the retry identity, not the submitted settings. */
+  draftFingerprintOnly?: true;
   /** Ordered media content hashes, independent of generated file names and take IDs. */
   outputDigest?: string;
   /** Submitted settings for this take, independent of the editable node. */
