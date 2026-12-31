@@ -8,6 +8,7 @@ import type { AssetRef, CanvasDocument, CanvasNode, CanvasNodeData, NodeTake, Vi
 import { emitEvent } from '../events.ts';
 import type { ProjectAccess } from '../projects/source-access.ts';
 import { captureRunInputs, fingerprint, takeFingerprints } from './run-review.ts';
+import { videoRecoveryInput } from './video-batch.ts';
 import { changedSettings } from './node-status.ts';
 import { ffmpegMedia } from '../media/ffmpeg.ts';
 import { toAssetRef } from '../projects/asset-paths.ts';
@@ -92,29 +93,27 @@ async function recoveredInput(store: ProjectStore, projectId: string, order: Vid
   // An unchanged spec needs no substitution, even if an edit changed the draft's key order.
   const stored = batch?.submittedFingerprint ?? (batch && requested && requested.durationSec === order.take.durationSec &&
     requested.resolution === order.take.resolution?.trim().toLowerCase() ? batch.inputFingerprint : undefined);
-  const fallback = { input: stored, requested };
-  if (batch?.submittedFingerprint && requested?.resolution) return fallback;
+  if (order.recoveryInput && requested) return { input: stored, recoveryInput: order.recoveryInput, requested };
+  // Older orders include the label in the draft fingerprint. Only derive a
+  // label-independent comparison from a draft we can still verify.
   try {
     const project = await store.getProject(projectId);
     const canvas = await store.readCanvas(project, order.canvasId);
     const node = canvas.nodes.find(item => item.id === order.nodeId);
-    if (!node || (!batch && !changedSettings(node.data, order.take))) return fallback;
+    // A legacy single receipt cannot verify a multi-output draft.
+    if (!node || (!batch && (node.data.batchCount ?? 1) > 1)) return;
     const snapshot = await captureRunInputs(store, project, canvas, node, access);
-    if (!batch) {
-      // A non-batch order has no dispatch snapshot. Only undo settings relative to recovery.
-      snapshot.inputs.label = '';
-      return { input: fingerprint(snapshot, order.take), requested };
-    }
+    const recoveryInput = videoRecoveryInput(snapshot, order.take);
+    if (!batch) return { input: undefined, recoveryInput, requested };
     // Verify the draft before overlaying the take in the canvas's current key order.
     // A resolution edit can precede duration when both were originally omitted.
     const matches = (inputs: typeof snapshot.inputs) => fingerprint({ ...snapshot, inputs }) === batch.inputFingerprint;
     if (!requested && matches(snapshot.inputs)) {
       const { durationSec, resolution } = node.data;
-      return { input: stored, requested: { durationSec, resolution: resolution?.trim().toLowerCase() } };
+      return { input: stored, recoveryInput, requested: { durationSec, resolution: resolution?.trim().toLowerCase() } };
     }
-    const effective = () => ({ input: fingerprint(snapshot, order.take), requested });
+    const effective = () => ({ input: stored ?? fingerprint(snapshot, order.take), recoveryInput, requested });
     if (matches({ ...snapshot.inputs, durationSec: undefined, resolution: undefined })) return effective();
-    if (batch.submittedFingerprint) return fallback;
     if (matches(snapshot.inputs)) return effective();
     // Legacy keys default omitted duration to five and lowercase resolution (including 4K).
     // Only the original fingerprint can distinguish these representations from edits.
@@ -130,7 +129,6 @@ async function recoveredInput(store: ProjectStore, projectId: string, order: Vid
   } catch {
     // fail-open: unavailable inputs must not prevent delivery of the original result.
   }
-  return fallback;
 }
 
 export async function prepareRestoredVideo(store: ProjectStore, projectId: string, order: VideoOrder,
@@ -150,13 +148,13 @@ export async function prepareRestoredVideo(store: ProjectStore, projectId: strin
     const recovered = unknown ? undefined : await recoveredInput(store, projectId, order, key, access);
     requested = recovered?.requested;
     const input = recovered?.input ?? batch?.inputFingerprint;
-    if (input) {
-      fingerprints = await takeFingerprints(store, projectId, input, outputs, access)
+    if (input || recovered?.recoveryInput) {
+      fingerprints = await takeFingerprints(store, projectId, input, outputs, access, recovered?.recoveryInput)
         // fail-open: an unreadable file disables reuse without preventing recovery.
         .catch(() => undefined);
-      if (!batch) fingerprints = { recoveryFingerprint: fingerprints?.inputFingerprint };
+      if (!batch) fingerprints = { recoveryFingerprint: fingerprints?.recoveryFingerprint };
     }
-    if (unknown || (batch && !recovered?.input)) fingerprints = { ...fingerprints, draftFingerprintOnly: true };
+    if (!recovered || (batch && !recovered.input)) fingerprints = { ...fingerprints, draftFingerprintOnly: true };
   }
   return ({ data }: CanvasNode): Partial<CanvasNodeData> => {
     const history = data.takeHistory ?? [];

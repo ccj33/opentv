@@ -2579,7 +2579,7 @@ export class WorkflowExecutor {
                 upscaleNeedsReview: task.compatible?.upscaleNeedsReview, costUsd: actualCostUsd ?? estimatedCostUsd,
               };
               job = this.upsertJob({ ...job, videoDispatch: undefined, videoTask: { taskId, workspaceId, status, actualCostUsd } });
-              const order = { ...task, ...draft, take };
+              const order = { ...task, ...draft, take, recoveryInput: reviewInputs && helpers.videoRecoveryInput(reviewInputs, take) };
               const acceptedOrder: VideoOrder = videoBatch?.receipt(order) ?? order;
               if (acceptedOrder.batch) supersededOrder = undefined;
               else await markSuperseded();

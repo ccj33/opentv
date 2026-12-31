@@ -150,13 +150,14 @@ export async function verifiedLegacyFingerprint(store: ProjectStore, project: Pr
 }
 
 export async function takeFingerprints(store: ProjectStore, projectId: string, inputs: string | undefined, assets: AssetRef[],
-  canAccessProject: ProjectAccess | undefined) {
+  canAccessProject: ProjectAccess | undefined, recoveryInput?: string) {
   const files = [];
   for (const ref of assets) {
     files.push([ref.id, ref.relativePath, await fileDigest(store, ref.sourceProjectId || projectId, ref.relativePath, canAccessProject)]);
   }
   return {
     inputFingerprint: inputs ? digest([inputs, files]) : undefined,
+    ...(recoveryInput && { recoveryFingerprint: digest([recoveryInput, files]) }),
     outputDigest: digest(files.map((file, index) => [assets[index].kind, file[2]])),
   };
 }

@@ -9,6 +9,15 @@ type Batch = NonNullable<VideoOrder['batch']>;
 type Draft = Pick<VideoOrder, 'canvasId' | 'nodeId' | 'inputKey' | 'imageInputs' | 'id' | 'jobId' | 'completionDigest'>;
 const sameScope = (a: Scope, b: Scope) => a.accountHash === b.accountHash && a.workspaceId === b.workspaceId;
 
+// The video request never uses the shot label. Append the two gateway settings
+// in a fixed order even when the draft inherited one or both of them.
+export function videoRecoveryInput(snapshot: Parameters<typeof fingerprint>[0], spec?: Parameters<typeof fingerprint>[1]) {
+  const { durationSec, resolution, ...inputs } = snapshot.inputs;
+  return fingerprint({ ...snapshot, inputs: { ...inputs, label: '' } }, {
+    durationSec: spec?.durationSec ?? durationSec, resolution: spec?.resolution ?? resolution,
+  });
+}
+
 export function videoBatchRun(last: VideoOrder | undefined, total: number, inputs: Parameters<typeof fingerprint>[0] | undefined,
   replaces?: string, resume?: VideoOrder, inputFingerprint = inputs ? fingerprint(inputs) : randomUUID()) {
   if (last?.supersededBy) last = undefined;
@@ -43,7 +52,8 @@ export function videoBatchRun(last: VideoOrder | undefined, total: number, input
         const submitted = inputs && fingerprint(inputs, orderTake);
         if (submitted && submitted !== inputFingerprint) batch.submittedFingerprint = submitted;
         const orderId = pending ? draft.id + '-r' + attempt : draft.id;
-        pending = { ...draft, ...scope, id: orderId, take: { ...orderTake, id: 'take-' + orderId }, batch, status: 'pending', taskId: '' };
+        const recoveryInput = inputs && videoRecoveryInput(inputs, orderTake);
+        pending = { ...draft, ...scope, recoveryInput, id: orderId, take: { ...orderTake, id: 'take-' + orderId }, batch, status: 'pending', taskId: '' };
         await save(pending);
         return key;
       },

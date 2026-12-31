@@ -89,8 +89,10 @@ async function interruptVideo(f: Awaited<ReturnType<typeof setup>>, count = 1, l
   if (legacy !== undefined) {
     for (const item of project.videoOrders!) {
       const batch = item.batch!;
-      if (legacy) delete batch.submittedFingerprint;
-      else batch.submittedFingerprint ??= batch.inputFingerprint;
+      if (legacy) {
+        delete item.recoveryInput;
+        delete batch.submittedFingerprint;
+      } else batch.submittedFingerprint ??= batch.inputFingerprint;
     }
     await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
   }
@@ -203,6 +205,56 @@ for (const [scenario, initial, edit] of [
     }
   });
 }
+
+test('a display rename survives reverting recovered video settings', async t => {
+  const store = await recoveryStore(t);
+  for (const [count, before, after, edit] of [
+    [1, 'New', 'New'],
+    [2, 'New', 'New'],
+    [4, 'New', 'New'],
+    [0, 'New', 'Final'],
+    [1, 'Shot', 'New'],
+    [2, 'New', 'Shot'],
+    [1, 'New', 'Final', 'prompt'],
+    [2, 'New', 'New', 'seed'],
+    [1, 'New', 'New', 'file'],
+    [0, 'New', 'Final', 'legacy count'],
+  ] as const) {
+    await t.test(`${count || 'non-batch'}, ${before} to ${after}, ${edit ?? 'original'}`, async child => {
+      const total = count || 1;
+      const f = await setup(child, 'video', total);
+      const [id, , shot] = f.args;
+      await f.store.updateNode(...f.args, { data: dispatched });
+      const order = await interruptVideo(f, total, edit === 'legacy count' ? true : undefined);
+      assert.partialDeepStrictEqual(order.take, dispatched);
+      if (!count) {
+        const project = await f.store.getProject(id);
+        delete project.videoOrders![0].batch;
+        await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
+      }
+      const { editor, canvasSaves, reopen } = await openEditor(child, f, store);
+      editor.updateNode(shot, { label: before, resolution: '1080p', durationSec: 10,
+        ...(edit === 'seed' && { seed: 42 }), ...(edit === 'legacy count' && { batchCount: 2 }) }, true, true);
+      assert.ok(await canvasSaves.flushAll());
+      await f.reopen().recoverVideoOrder(id, order.id);
+      const recovered = (await reopen()).nodes[0].data;
+      if (edit === 'file') {
+        const file = await f.store.resolveAssetAbsolutePath(id, recovered.outputAssets![0].relativePath);
+        await writeFile(file, 'changed');
+      }
+      editor.updateNode(shot, { ...dispatched, label: after, batchCount: total,
+        ...(edit === 'prompt' && { prompt: 'different' }) }, true, true);
+      assert.ok(await canvasSaves.flushAll());
+      const saved = (await reopen()).nodes[0].data;
+      await editor.runStaleNodes();
+      const completed = (await reopen()).nodes[0].data;
+      const generate = edit === 'prompt' || edit === 'seed' || edit === 'file';
+      const expected = generate ? total * 2 : total;
+      assert.deepEqual([f.keys().length, completed.takeHistory?.length, saved.stale], [expected, expected, generate]);
+      assert.equal(completed.label, after);
+    });
+  }
+});
 
 test('recovery restores and reuses dispatched settings across order formats', async t => {
   const store = await recoveryStore(t);

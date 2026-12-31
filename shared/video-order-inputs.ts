@@ -12,13 +12,15 @@ declare module './types.ts' {
   interface NodeTake {
     /** A legacy batch fingerprint verifies retry identity only. */
     draftFingerprintOnly?: true;
-    /** Non-batch recovery baseline for reverting settings, never for generation reuse. */
+    /** Output-bound recovery baseline for reverting settings, never for generation reuse. */
     recoveryFingerprint?: string;
   }
 
   interface VideoOrder {
     /** Request settings at submission. See `videoOrderInputKey`. */
     inputKey?: string;
+    /** Dispatched video inputs without the display label. Never used for retries. */
+    recoveryInput?: string;
     /** Job ID of a new order the user confirmed while this one was still unconfirmed.
      * This order stays recoverable, but runs no longer check it and its video
      * does not replace the newer result. */
