@@ -247,7 +247,7 @@ export interface StaleState {
   stale?: boolean;
   staleReason?: string;
   staleSince?: string;
-  staleBaseInputs?: string | Record<string, string>;
+  staleBaseInputs?: string;
 }
 
 export const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [

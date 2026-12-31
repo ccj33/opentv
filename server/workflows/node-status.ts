@@ -16,83 +16,42 @@ function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) 
     outputs.every((asset, index) => asset.id === incoming.outputAssets?.[index]?.id);
 }
 
-// Compare only the selected node and its populated upstream inputs. Keep
-// this transient history marker separate from the provider's run fingerprint.
-function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], next?: {
-  links: (target: string) => CanvasEdge[];
-  added: Map<string, number>;
-  byId: Map<string, CanvasNode>;
-}) {
+// Read each saved graph independently. Unfinished nodes pass through their
+// ancestors, but their own defaults and edge IDs are not generation inputs.
+function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[]) {
   const byId = new Map(nodes.map(node => [node.id, node]));
   let incoming: Map<string, CanvasEdge[]> | undefined;
-  function links(target: string) {
+  function snapshot(id: string) {
     incoming ??= Map.groupBy(edges, edge => edge.target);
-    return incoming.get(target) ?? [];
-  }
-  const routing = next?.links ?? links;
-  const node = (id: string) => byId.get(id) ?? next?.byId.get(id);
-  // The editor appends edges in edit order. A newly connected unfinished
-  // branch was clean with the inputs it had when it reached the result.
-  function inputsAtConnection(target: string, index?: number) {
-    if (!next || index === undefined) return links(target);
-    const earlier = next.links(target).filter(edge => (next.added.get(edge.id) ?? Infinity) < index);
-    return earlier.length ? [...links(target), ...earlier] : links(target);
-  }
-  function branchInputs(root: string, selected: string, branches: Map<string, number | undefined>) {
     const inputs: unknown[] = [];
-    const ids = new Set([root]);
+    const unfinished: unknown[] = [];
+    const ids = new Set([id]);
     for (const target of ids) {
-      const data = node(target)?.data;
-      if (data && (target === selected || hasConnectionContent(data))) {
+      const data = byId.get(target)?.data;
+      if (!data) continue;
+      if (target === id || hasConnectionContent(data)) {
         inputs.push([target, ...STALE_TRIGGER_KEYS.map(key => data[key])]);
       }
-      for (const edge of inputsAtConnection(target, branches.get(target))) {
-        const source = node(edge.source);
-        if (!source || !hasConnectionContent(source.data)) continue;
-        ids.add(edge.source);
-        inputs.push([edge.id, edge.source, target, edge.sourceHandle, edge.targetHandle]);
-      }
-      // Compare the same unfinished routes even when their connection
-      // and an edit behind them share the first autosave.
-      for (const edge of routing(target)) {
-        const source = node(edge.source);
-        // A branch created in this save still needs a baseline.
-        if (source && !hasConnectionContent(source.data) && !branches.has(edge.source)) {
-          branches.set(edge.source, next?.added.get(edge.id));
+      for (const edge of incoming.get(target) ?? []) {
+        const source = byId.get(edge.source);
+        if (!source) continue;
+        ids.add(source.id);
+        if (hasConnectionContent(source.data)) {
+          inputs.push([edge.id, source.id, target, edge.sourceHandle, edge.targetHandle]);
+        } else {
+          unfinished.push([source.id, target]);
         }
       }
     }
-    return hash('sha256', JSON.stringify(inputs));
+    return { digest: hash('sha256', JSON.stringify(inputs)), unfinished: JSON.stringify(unfinished) };
   }
-  // Each unfinished node starts an optional branch. Its own settings and
-  // connection supply no input, but populated inputs behind it still matter.
-  function digest(id: string) {
-    const branches = new Map<string, number | undefined>();
-    const selected = branchInputs(id, id, branches);
-    if (!branches.size) return selected;
-    const inputs: Record<string, string> = { selected };
-    for (const root of branches.keys()) inputs[hash('sha256', root)] = branchInputs(root, id, branches);
-    return inputs;
-  }
-  return { byId, digest, links };
-}
-
-// The selected take always needs the same populated inputs. Compare inputs
-// behind unfinished nodes only while those branches are connected in both.
-function sameInputs(before: CanvasNodeData['staleBaseInputs'], after: string | Record<string, string>) {
-  if (!before) return false;
-  const base = typeof before === 'string' ? { selected: before } : before;
-  if (typeof after === 'string') return base.selected === after;
-  return base.selected === after.selected &&
-    Object.entries(after).every(([key, digest]) => !(key in base) || base[key] === digest);
+  return { byId, snapshot };
 }
 
 export function orderSaveContext(existing: CanvasDocument, nodes: CanvasNode[], edges?: CanvasEdge[]) {
+  const before = orderInputs(existing.nodes, existing.edges);
   const after = orderInputs(nodes, edges ?? existing.edges);
-  const added = new Map(edges?.map((edge, index) => [edge.id, index]));
-  for (const edge of existing.edges) added.delete(edge.id);
-  const before = orderInputs(existing.nodes, existing.edges, { ...after, added });
-  return { edges, existingById: before.byId, before: before.digest, after: after.digest };
+  return { existingById: before.byId, before: before.snapshot, after: after.snapshot };
 }
 
 export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData, mediaBatches: boolean, historyRestore = false,
@@ -113,18 +72,21 @@ export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData,
   // A lookup in an older renderer can write running, error or completed for the same selection.
   if (settledMedia && sameMediaSelection(previous, data)) {
     const orderChanged = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode;
-    // A full save can include both a connect and disconnect before legacy Undo.
-    let base = stale ? previous.staleBaseInputs : undefined;
-    let keep = stale && !data.stale && !historyRestore;
-    if (context && keep) {
-      // A lookup may change status or lag behind recovered history while
-      // carrying edits. Returning to the clean inputs still proves Undo.
-      const after = context.after(id);
-      keep = !sameInputs(base, after) && (orderChanged || !!restored || sameInputs(context.before(id), after));
-    } else if (context && !stale && data.stale) {
+    let base = stale && typeof previous.staleBaseInputs === 'string' ? previous.staleBaseInputs : undefined;
+    let unchanged = false;
+    if (context && (base || (!stale && data.stale))) {
       const before = context.before(id);
-      if (context.edges || !sameInputs(before, context.after(id))) base = before;
+      const after = context.after(id);
+      // A changed unfinished route can hide a clean intermediate edit that
+      // never reached the server. Don't infer its inputs from edge order.
+      if (before.unfinished !== after.unfinished) base = undefined;
+      else if (!stale && before.digest !== after.digest) base = before.digest;
+      else if (base && history && sent) {
+        unchanged = before.digest === after.digest && after.digest !== base &&
+          history.length === sent.length && sent.every((take, index) => take.id === history[index].id);
+      }
     }
+    const keep = stale && !data.stale && !historyRestore && (orderChanged || restored || unchanged);
     order = { status, errorMessage, errorCode,
       staleBaseInputs: data.stale || keep ? base : undefined,
       ...(keep && { stale, staleReason: previous.staleReason, staleSince: previous.staleSince }),

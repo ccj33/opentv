@@ -26,6 +26,9 @@ for (const kind of ['image', 'video'] as const) for (const complete of [true, fa
     assert.equal((await put(await read(), warning)).status, 200);
     assert.partialDeepStrictEqual(await f.selection(), warning);
     assert.equal((await put(await read(), cleared)).status, 200);
+    // With no saved input change, a settled clear is indistinguishable from Undo.
+    assert.equal((await read()).nodes[0].data.stale, false);
+    assert.equal((await put(await read(), warning)).status, 200);
     const original = await read();
     assert.partialDeepStrictEqual(original.nodes[0].data, warning);
     const lookup = structuredClone(original.nodes);

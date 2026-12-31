@@ -92,26 +92,73 @@ function connectionHistory(kind: 'image' | 'video') {
   return { initial, links, edit };
 }
 
-for (const kind of ['image', 'video'] as const) {
-  test(kind + ' shorter-history lookups preserve warnings through new unfinished branches', () => {
-    const { initial, links: [route, , second, ancestor], edit } = connectionHistory(kind);
-    for (const created of [false, true]) {
-      const start = created ? { ...initial, nodes: initial.nodes.filter(node => node.id !== route.source) } : initial;
-      for (const edits of [[route, ancestor], [route, ancestor, second]]) {
-        const changed = edits.reduce(edit, initial);
-        const { nodes, edges } = changed;
-        const saved = retainOrderState(nodes[0], start.nodes[0].data, true, false, orderSaveContext(start, nodes, edges));
-        const takeHistory = [...saved.data.takeHistory!, take('recovered')];
-        const previous = { ...saved.data, activeTakeIndex: 0, takeHistory };
-        const recovered = { ...changed, nodes: [{ ...saved, data: previous }, ...nodes.slice(1)] };
+function save(previous: CanvasDocument, snapshot: CanvasDocument) {
+  const { nodes, edges } = snapshot;
+  const context = orderSaveContext(previous, nodes, edges);
+  const result = retainOrderState(nodes[0], previous.nodes[0].data, true, false, context);
+  return { ...snapshot, nodes: [result, ...nodes.slice(1)] };
+}
+
+for (const kind of ['image', 'video'] as const) for (const count of [1, 2, 4]) {
+  test(kind + ' legacy lookup, recovery and grouped history with ' + count + ' outputs', () => {
+    const { initial, links: [route, direct, second, ancestor], edit } = connectionHistory(kind);
+    const result = initial.nodes[0];
+    const takes = Array.from({ length: count }, (_, i) => take(String(i)));
+    Object.assign(result.data, { takeHistory: takes, outputAssets: takes.at(-1)!.outputAssets });
+    const routed = edit(initial, route);
+    const connected = edit(routed, ancestor);
+    const detached = edit(connected, route);
+    const fresh = edit(detached, { ...route, id: 'fresh' });
+    const added = edit(edit(initial, ancestor), route);
+    const text = structuredClone(added);
+    text.nodes[2].data.prompt = 'edited before autosave';
+    text.nodes = markInputsStale(text.nodes, text.edges, ['pending'], 'changed', 'now').nodes;
+    const linked = edit(initial, direct);
+    const settings = structuredClone(linked);
+    settings.nodes[0].data.seed = 42;
+    const deleted = edit(settings, direct);
+    deleted.nodes = deleted.nodes.filter(node => node.id !== 'a');
+    const without = (id: string) => ({ ...initial, nodes: initial.nodes.filter(node => node.id !== id) });
+
+    // Enumerate every intermediate autosave. Main clears settled lookups,
+    // retains shorter-history warnings and accepts clean Undo snapshots.
+    for (const [history, known] of [
+      [[routed, connected, detached, fresh], (mask: number) => !(mask & 2)],
+      [[without('a'), initial, edit(initial, ancestor), added, text], (mask: number) => !!(mask & 4)],
+      [[without('pending'), initial, routed, connected], (mask: number) => !!(mask & 2)],
+      [[initial, routed, connected, edit(connected, second)], (mask: number) => !!(mask & 1)],
+      [[initial, linked, settings, deleted], () => true],
+    ] as const) {
+      const last = history.at(-1)!;
+      for (let mask = 0; mask < 2 ** (history.length - 2); mask++) {
+        let stored = history[0];
+        for (const [index, step] of history.slice(1, -1).entries()) {
+          if (mask & (1 << index)) stored = save(stored, step);
+        }
+        stored = save(stored, last);
+        const cleared = { ...last.nodes[0].data, stale: false, staleReason: undefined, staleSince: undefined };
+        const lookup = (data: CanvasNode['data']) => ({ ...last, nodes: [{ ...result, data }, ...last.nodes.slice(1)] });
+        const settled = save(stored, lookup(cleared));
+        const trace = JSON.stringify({ mask, edges: last.edges, nodes: last.nodes.map(node => node.id) });
+        assert.equal(settled.nodes[0].data.stale, known(mask), trace);
+        assert.deepEqual(settled.nodes[0].data.takeHistory, takes);
+        const changedHistory = lookup({ ...cleared, takeHistory: [take('older'), ...takes] });
+        assert.equal(save(stored, changedHistory).nodes[0].data.stale, false, trace);
+        for (const [cursor, undo] of history.entries()) {
+          const restored = save(settled, undo);
+          assert.equal(!!restored.nodes[0].data.stale, !!undo.nodes[0].data.stale);
+          for (const redo of history.slice(cursor + 1)) {
+            assert.equal(!!save(restored, redo).nodes[0].data.stale, !!redo.nodes[0].data.stale);
+          }
+        }
+        const takeHistory = [...takes, take('recovered')];
+        const recovered = lookup({ ...stored.nodes[0].data, activeTakeIndex: count - 1, takeHistory });
         for (const patch of [{}, { status: 'running' }, { status: 'error' }, { errorMessage: 'failed' },
           { errorCode: 'rate_limited' }, { label: 'renamed' }, { prompt: 'concurrent' }] as const) {
-          const lookup = { ...initial.nodes[0], data: { ...initial.nodes[0].data, stale: false, ...patch } };
-          const context = orderSaveContext(recovered, [lookup, ...nodes.slice(1)], edges);
-          const { data } = retainOrderState(lookup, previous, true, false, context);
+          const { data } = save(recovered, lookup({ ...cleared, ...patch })).nodes[0];
           assert.partialDeepStrictEqual(data, {
-            stale: true, staleReason: 'changed', staleSince: 'now', takeHistory, activeTakeIndex: 0,
-          }, JSON.stringify({ created, edits: edits.length, patch }));
+            stale: true, staleReason: 'changed', staleSince: 'now', takeHistory, activeTakeIndex: count - 1,
+          });
         }
       }
     }
@@ -127,15 +174,14 @@ for (const kind of ['image', 'video'] as const) test(kind + ' legacy autosaves p
     const seen = new Set<string>();
     for (const [previous, steps] of saved) {
       for (const [cursor, snapshot] of history.entries()) {
-        const { nodes, edges } = snapshot;
-        const context = orderSaveContext(previous, nodes, edges);
-        const merged = retainOrderState(nodes[0], previous.nodes[0].data, true, false, context);
+        const merged = save(previous, snapshot);
+        const { stale, staleBaseInputs } = merged.nodes[0].data;
         const trace = steps + ' save@' + cursor;
-        assert.equal(!!merged.data.stale, !!nodes[0].data.stale, trace);
-        const key = JSON.stringify([edges, merged.data.staleBaseInputs]);
+        assert.equal(!!stale, !!snapshot.nodes[0].data.stale, trace);
+        const key = JSON.stringify([merged.edges, stale, staleBaseInputs]);
         if (seen.has(key)) continue;
         seen.add(key);
-        saved.set({ ...snapshot, nodes: [merged, ...nodes.slice(1)] }, trace);
+        saved.set(merged, trace);
       }
     }
     if (depth === 4) return;
