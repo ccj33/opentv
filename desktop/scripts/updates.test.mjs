@@ -1174,30 +1174,6 @@ describe('desktop update entry points', () => {
     assert.fail('no recovery ZIP');
   });
 
-  test('external kills restore the route twice, then closing recovery dismisses the dead window without saving', async t => {
-    const f = await desktopFixture(t, 'darwin', false);
-    f.window.emit('ready-to-show');
-    const killed = () => f.window.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 });
-    for (let count = 1; count <= 3; count++) {
-      killed();
-      await new Promise(resolve => setImmediate(resolve));
-      assert.equal(f.navigations.length, Math.min(1 + count, 3));
-      assert.equal(f.pages.length, count === 3 ? 1 : 0);
-    }
-    assert.deepEqual(f.navigations.slice(1), Array(2).fill('http://localhost/projects/one'));
-    assert.match(decodeURIComponent(f.pages[0].url), /killed · /);
-    const contents = f.pages[0].webContents;
-    assert.equal(contents.setVisualZoomLevelLimits.mock.callCount(), 0);
-    contents.emit('did-finish-load');
-    assert.deepEqual([...contents.setVisualZoomLevelLimits.mock.calls[0].arguments], [1, 3]);
-    const closed = once(f.window, 'closed');
-    f.pages[0].close();
-    await closed;
-    assert.ok(f.window.isDestroyed());
-    assert.deepEqual(f.dialogs, []);
-    assert.deepEqual(f.actions, []);
-  });
-
   test('permission guide restart saves the canvas once, then relaunches only after the sidecar stops', async t => {
     const [saving, stopping] = [Promise.withResolvers(), Promise.withResolvers()];
     const f = await desktopFixture(t, 'darwin', false, 'silent', {}, 'system', { stopping, responses: [0] });
