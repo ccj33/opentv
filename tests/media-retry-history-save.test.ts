@@ -24,6 +24,8 @@ for (const kind of ['image', 'video'] as const) for (const complete of [true, fa
     const warning = { stale: true, staleReason: 'upstream changed', staleSince: '2026-01-01T00:00:00.000Z' };
     const cleared = { stale: false, staleReason: undefined, staleSince: undefined };
     assert.equal((await put(await read(), warning)).status, 200);
+    assert.partialDeepStrictEqual(await f.selection(), warning);
+    assert.equal((await put(await read(), cleared)).status, 200);
     const original = await read();
     assert.partialDeepStrictEqual(original.nodes[0].data, warning);
     const lookup = structuredClone(original.nodes);
@@ -117,6 +119,10 @@ for (const kind of ['image', 'video'] as const) {
   for (const [scenario, connected, localPrompt, edit, client] of [
     ['old editor prompt', false, 'original', 'prompt', 'legacy'],
     ['old editor seed', false, 'original', 'seed', 'legacy'],
+    ['configured', true, 'original', 'text', 'legacy'],
+    ['renamed', true, 'original', 'text', 'legacy'],
+    ['automatic model', true, 'original', 'text', 'legacy'],
+    ['interrupted upstream', true, 'original', 'text', 'draft'],
     ['interrupted prompt', false, 'original', 'prompt', 'draft'],
     ['prompt', false, 'original', 'prompt'],
     ['seed', false, 'original', 'seed'],
@@ -135,6 +141,9 @@ for (const kind of ['image', 'video'] as const) {
       const { nodes } = await read();
       if (localPrompt === undefined) delete nodes[0].data.prompt;
       else nodes[0].data.prompt = localPrompt;
+      if (scenario === 'configured') Object.assign(nodes[0].data, { negativePrompt: 'blur', seed: 0 });
+      if (scenario === 'renamed') nodes[0].data.seed = 17;
+      if (scenario === 'automatic model') delete nodes[0].data.model;
       nodes.push({ id: 'text', type: 'text', position: { x: 0, y: 0 },
         data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
       await f.store.updateCanvas(projectId, canvasId, { nodes, edges: [{ id: 'link', source: 'text', target: nodeId }] });
@@ -142,6 +151,11 @@ for (const kind of ['image', 'video'] as const) {
     const generated = await f.submit();
     assert.equal(generated.status, 200, await generated.text());
     const original = await read();
+    if (scenario === 'renamed') {
+      original.nodes[0].data.label = 'Renamed after generation';
+      await f.store.updateCanvas(projectId, canvasId, { nodes: original.nodes });
+      original.revision = (await read()).revision;
+    }
     assert.equal(f.keys().length, 1);
     assert.equal(original.nodes[0].data.takeHistory?.length, 1);
 

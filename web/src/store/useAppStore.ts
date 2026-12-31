@@ -49,6 +49,7 @@ import {
   computeAlignedPositions,
   computeNonOverlappingPosition,
   markDownstreamStale,
+  STALE_TRIGGER_KEYS,
   type AlignMode,
 } from '@shared/canvas-graph';
 import {
@@ -279,29 +280,6 @@ const STORAGE_CANVAS_INPUT = 'canvasInputMode';
 const STORAGE_CANVAS_SCROLLBARS = 'canvasScrollbarMode';
 const STORAGE_CANVAS_MINIMAP = 'canvasMinimapVisible';
 export const STORAGE_DRAWER_PINNED = 'drawerPinned';
-
-const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
-  'prompt',
-  'negativePrompt',
-  'dialogueText',
-  'model',
-  'providerId',
-  'mode',
-  'aspectRatio',
-  'resolution',
-  'outscale', 'videoUpscaleUrl',
-  'durationSec',
-  'generateAudio',
-  'voiceId',
-  'speakerVoice',
-  'audioTrackKind',
-  'seed',
-  'presets',
-  'inputAssets', 'imageMask', 'imageExpand', 'referenceLinks',
-  'scriptShots',
-  'outputAssets',
-  'outputText',
-];
 
 function isFieldEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;

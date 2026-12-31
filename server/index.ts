@@ -1107,7 +1107,7 @@ export async function createServer(
         patch: {
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.nodes !== undefined
-            ? { nodes: executor.mergeClientCanvasNodes(existing, body.nodes, body.historyRestore === true) }
+            ? { nodes: executor.mergeClientCanvasNodes(existing, body.nodes, body.historyRestore === true, body.edges) }
             : {}),
           ...(body.edges !== undefined ? { edges: body.edges } : {}),
           ...(body.groups !== undefined ? { groups: body.groups } : {}),

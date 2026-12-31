@@ -1,4 +1,4 @@
-import type { AspectRatio, CanvasEdge, CanvasNode, NodeType } from './types.ts';
+import type { AspectRatio, CanvasEdge, CanvasNode, CanvasNodeData, NodeType } from './types.ts';
 
 export type AlignMode = 'left' | 'top' | 'center-y' | 'distribute-x';
 
@@ -231,6 +231,29 @@ export function findDownstreamNodeIds(
 
   return downstream;
 }
+
+export const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
+  'prompt',
+  'negativePrompt',
+  'dialogueText',
+  'model',
+  'providerId',
+  'mode',
+  'aspectRatio',
+  'resolution',
+  'outscale', 'videoUpscaleUrl',
+  'durationSec',
+  'generateAudio',
+  'voiceId',
+  'speakerVoice',
+  'audioTrackKind',
+  'seed',
+  'presets',
+  'inputAssets', 'imageMask', 'imageExpand', 'referenceLinks',
+  'scriptShots',
+  'outputAssets',
+  'outputText',
+];
 
 export function markDownstreamStale(
   nodes: CanvasNode[],
