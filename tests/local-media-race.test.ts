@@ -887,8 +887,10 @@ test('second-write failure under ulimit -n 64 with extra reserved descriptors re
   ], { timeout: 30_000 });
 });
 
-for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-write-eio'] as const) {
-  test(`rollback restores both existing files when descriptors run out (${mode}) and retry succeeds`, async t => {
+for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-write-eio', 'partial-one-fd'] as const) {
+  const title = mode === 'partial-one-fd' ? 'partial write with one free descriptor keeps both backups'
+    : `both originals survive descriptor pressure (${mode}) and retry succeeds`;
+  test(title, async t => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), `media emfile-${mode}-`)));
     t.after(() => rm(dir, { recursive: true, force: true }));
     const childScript = `
@@ -920,13 +922,13 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
       await sample.close();
 
       let openCount = 0;
-      let maxOpenFds = Number.POSITIVE_INFINITY;
+      let maxOpenFds = 2; // One destination plus one reserve.
       let firstWritten = false;
       let failedOnce = false;
 
       const realOpen = fs.open;
       mock.method(fs, 'open', async function(target, flags, ...rest) {
-        if (mode === 'second-open-emfile' && firstWritten && !failedOnce && target === second) {
+        if (mode === 'second-open-emfile' && !failedOnce && target === second) {
           failedOnce = true;
           // Exhaust all remaining free descriptors right before opening the second destination.
           maxOpenFds = openCount;
@@ -965,13 +967,13 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
           return res;
         }
         if (!failedOnce && Buffer.isBuffer(data) && data.equals(updated.outputs[1].buffer)) {
-          if (mode === 'second-partial-write-eio' && offset === 0) {
+          if (mode.includes('partial') && offset === 0) {
             return write.call(this, data, 0, Math.max(1, data.length - 8), position);
           }
-          if (mode === 'second-write-eio' || mode === 'second-partial-write-eio') {
+          if (mode !== 'second-open-emfile') {
             failedOnce = true;
             // Exhaust all remaining free descriptors while the second target handle is open.
-            maxOpenFds = mode === 'second-partial-write-eio' ? 1 : openCount;
+            maxOpenFds = mode === 'partial-one-fd' ? 1 : openCount;
             throw Object.assign(new Error('write failed'), { code: 'EIO' });
           }
         }
@@ -987,24 +989,36 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
         }),
         error => {
           assert.equal(error?.code, expectedCode);
-          assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
+          if (mode === 'partial-one-fd') assert.match(error.message, /rollback failed.*backups/i);
+          else assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
           return true;
         },
       );
       assert.equal(failedOnce, true);
+      assert.equal(firstWritten, mode !== 'second-open-emfile');
 
       // Capacity returns before reading back and retrying.
       maxOpenFds = Number.POSITIVE_INFINITY;
       assert.equal(openCount, 0);
-      assert.deepEqual(await readFile(first), original);
-      assert.deepEqual(await readFile(second), original);
-      assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
-
+      if (mode === 'partial-one-fd') {
+        assert.deepEqual(await readFile(first), updated.outputs[0].buffer);
+        const partial = Buffer.from(original);
+        updated.outputs[1].buffer.copy(partial, 0, 0, updated.outputs[1].buffer.length - 8);
+        assert.deepEqual(await readFile(second), partial);
+        const stage = (await readdir(dir)).find(name => name.startsWith('.opentv-media-'));
+        assert.ok(stage);
+        assert.deepEqual(await readFile(join(dir, stage, '0.old')), original);
+        assert.deepEqual(await readFile(join(dir, stage, '1.old')), original);
+      } else {
+        assert.deepEqual(await readFile(first), original);
+        assert.deepEqual(await readFile(second), original);
+        assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
+      }
       assert.ok(failure?.retrySave);
       await failure.retrySave();
       assert.deepEqual(await readFile(first), updated.outputs[0].buffer);
       assert.deepEqual(await readFile(second), updated.outputs[1].buffer);
-      assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
+      if (mode !== 'partial-one-fd') assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
     `;
     const run = promisify(execFile);
     await run(process.execPath, [
@@ -1018,7 +1032,7 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
   });
 }
 
-test('single-descriptor rollback still preserves concurrent external edits and backups', async t => {
+test('EMFILE after publication preserves concurrent external edits and backups', async t => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media emfile-edit-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const childScript = `
@@ -1041,6 +1055,7 @@ test('single-descriptor rollback still preserves concurrent external edits and b
       outputs: [
         { buffer: makeValidPng(1), mimeType: 'image/png' },
         { buffer: makeValidPng(2), mimeType: 'image/png' },
+        { buffer: makeValidPng(3), mimeType: 'image/png' },
       ],
     };
     await writeFile(first, original);
@@ -1106,7 +1121,7 @@ test('single-descriptor rollback still preserves concurrent external edits and b
       },
     );
     maxOpenFds = Number.POSITIVE_INFINITY;
-    assert.equal(firstReopenedForRollback, true);
+    assert.equal(firstReopenedForRollback, false);
     assert.equal(openCount, 0);
     assert.deepEqual(await readFile(first), userEdit);
     assert.deepEqual(await readFile(second), original);

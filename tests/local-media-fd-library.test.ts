@@ -1,5 +1,5 @@
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -9,30 +9,44 @@ import { rawProcessEnv } from '../server/providers/store.ts';
 const run = promisify(execFile);
 
 const options = { skip: process.platform === 'win32' };
-test('configured library restores originals when the second open exhausts ulimit -n 64', options,
-  t => exhaustDescriptors(t, 'restore'));
-test('single-descriptor rollback removes a multi-chunk tail and allows retry', options,
-  t => exhaustDescriptors(t, 'restore-long'));
-test('configured library retains backups if the preference changes during single-descriptor rollback', options,
+test('direct save keeps both originals and allows retry on EMFILE', options,
+  t => exhaustDescriptors(t, 'direct'));
+test('direct rollback accepts 64 KiB destination reads and allows retry after a second write failure', options,
+  t => exhaustDescriptors(t, 'short-read'));
+test('configured library retains both backups when the second open exhausts ulimit -n 64', options,
+  t => exhaustDescriptors(t, 'clean'));
+test('configured library retains backups when the preference changes at exhaustion', options,
   t => exhaustDescriptors(t, 'stale'));
 
-test('single-descriptor rollback stops at a short write if the unwritten bytes change', options,
-  t => exhaustDescriptors(t, 'edit'));
-test('single-descriptor rollback preserves edits to bytes already verified after a short write', options,
-  t => exhaustDescriptors(t, 'mid-read'));
-test('single-descriptor rollback stops at a short write if the preference changes', options,
-  t => exhaustDescriptors(t, 'switch'));
-
 const mappedOptions = { skip: process.platform !== 'linux' || spawnSync('python3', ['--version']).status !== 0 };
-test('single-descriptor rollback preserves a mapped edit before the first write', mappedOptions,
-  t => exhaustDescriptors(t, 'mapped'));
-test('single-descriptor rollback preserves a mapped edit before a short-write retry', mappedOptions,
-  t => exhaustDescriptors(t, 'mapped-retry'));
-test('single-descriptor rollback preserves a mapped edit in the scanned tail before truncation', mappedOptions,
-  t => exhaustDescriptors(t, 'mapped-tail'));
+test('descriptor exhaustion preserves shared mappings and recoverable originals', mappedOptions, async t => {
+  const covered = new Set<number>();
+  for (const base of new Set([tmpdir(), '/tmp', '/dev/shm'])) {
+    const info = await statfs(base).catch(error => {
+      if (error.code !== 'ENOENT' && error.code !== 'EACCES') throw error;
+    });
+    if (!info || covered.has(info.type)) continue;
+    const root = await mkdtemp(join(base, 'media-mapped-')).catch(error => {
+      if (base === tmpdir() || !['EROFS', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    });
+    if (!root) continue;
+    t.after(() => rm(root, { recursive: true, force: true }));
+    covered.add(info.type);
+    for (const size of ['shorter', 'equal', 'longer']) {
+      // On tmpfs the shorter save stops before rollback is reachable.
+      const points = ['exhaustion'];
+      if (size !== 'shorter' || info.type !== 0x01021994) points.push('compare', 'write', 'retry');
+      if (size === 'longer') points.push('tail', 'identity', 'truncate');
+      for (const point of points) {
+        await t.test(`mapped edit at ${point} with ${size} replacement on fs 0x${info.type.toString(16)}`,
+          sub => exhaustDescriptors(sub, size, point, root));
+      }
+    }
+  }
+});
 
-async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'restore-long' | 'stale' | 'edit' | 'mid-read' | 'switch' | 'mapped' | 'mapped-retry' | 'mapped-tail') {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-emfile-')));
+async function exhaustDescriptors(t: TestContext, mode: string, point = '', base = tmpdir()) {
+  const dir = await realpath(await mkdtemp(join(base, 'media library-emfile-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const isolatedHome = join(dir, 'home');
   const locksDir = join(dir, 'locks');
@@ -50,7 +64,8 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'restore-lon
     import { identifyLibrary, LibraryWriter } from './server/projects/library-lock.ts';
     import { saveLocalMedia } from './server/providers/local-media-save.ts';
 
-    const [root, mode] = process.argv.slice(1);
+    const [root, mode, point] = process.argv.slice(1);
+    const direct = mode === 'direct' || mode === 'short-read';
     const libraryDir = join(root, 'projects');
     const locksDir = join(root, 'locks');
     const configPath = join(root, 'projects-location.json');
@@ -63,7 +78,7 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'restore-lon
       knownRoots: [],
     };
     await writeFile(configPath, JSON.stringify(config));
-    if (mode === 'stale' || mode === 'switch') await writeFile(configPath + '.next', JSON.stringify({ ...config, revision: 2 }));
+    if (mode === 'stale') await writeFile(configPath + '.next', JSON.stringify({ ...config, revision: 2 }));
 
     const location = {
       ok: true,
@@ -80,11 +95,12 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'restore-lon
     const first = join(libraryDir, 'frame.png');
     const second = join(libraryDir, 'frame-2.png');
     const cut = 64 * 1024;
-    const tail = mode === 'mapped-tail';
-    const original1 = Buffer.alloc(tail ? cut : 1024 * 1024, 1);
+    const tail = ['tail', 'identity', 'truncate'].includes(point);
+    const original1 = Buffer.alloc(mode === 'shorter' ? 20 * cut : mode === 'longer' ? 8 * cut : 16 * cut, 1);
     const original2 = Buffer.from('library-original-2');
-    const next1 = Buffer.alloc(mode === 'restore-long' ? 3 * 1024 * 1024 : 1024 * 1024, 2);
+    const next1 = Buffer.alloc(16 * cut, 2);
     const expected = Buffer.from(next1);
+    const editOffset = tail ? original1.length + 4096 : 70000;
     const next2 = Buffer.from('library-replacement-2');
     await writeFile(first, original1);
     await writeFile(second, original2);
@@ -94,140 +110,160 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'restore-lon
     });
     const outputs = [next1, next2].map(buffer => ({ mimeType: 'image/png', buffer }));
     const held = [];
-    let switched = false;
-    let short = false;
     let edited = false;
-    const mapped = mode.startsWith('mapped');
     let editor, lines;
-    let scans = 0;
+    let comparedTail = false;
+    let mutations = 0;
+    let shortReads = 0;
     async function startEditor() {
       // Dirty the page without changing its contents before publication records its timestamps.
       editor = spawn('python3', ['-u', '-c', [
         'import mmap, sys',
         'f = open(sys.argv[1], "r+b")',
         'm = mmap.mmap(f.fileno(), 0, mmap.MAP_SHARED)',
-        'm[70000] = m[70000]',
+        'off = int(sys.argv[2]); m[off] = m[off]',
         'print("ready")',
         'sys.stdin.readline()',
-        'm[70000:70004] = b"EDIT"',
+        'm[off:off+4] = b"EDIT"',
         'print("edited")',
         'sys.stdin.readline()', // Keep the pipes open under descriptor pressure.
-      ].join('; '), first]);
+      ].join('; '), first, String(editOffset)]);
       lines = createInterface({ input: editor.stdout })[Symbol.asyncIterator]();
       assert.equal((await lines.next()).value, 'ready');
     }
+    async function edit() {
+      if (edited) return;
+      editor.stdin.write('go\\n');
+      assert.equal((await lines.next()).value, 'edited');
+      const probe = Buffer.alloc(4);
+      await held[0].read(probe, 0, 4, editOffset);
+      assert.equal(probe.toString(), 'EDIT');
+      expected.write('EDIT', editOffset);
+      edited = true;
+    }
+    const realLstat = fs.lstat;
+    mock.method(fs, 'lstat', async (target, ...args) => {
+      if (point === 'identity' && comparedTail && target === first) await edit();
+      return realLstat(target, ...args);
+    });
     const realOpen = fs.open;
-    const hook = mock.method(fs, 'open', async (target, flags, ...args) => {
+    async function exhaust() {
+      await assert.rejects(async () => {
+        for (;;) held.push(await realOpen(first, 'r'));
+      }, { code: 'EMFILE' });
+      if (point === 'exhaustion') await edit();
+    }
+    mock.method(fs, 'open', async (target, flags, ...args) => {
+      if (mode === 'short-read' && target === second && flags === 'r+') {
+        const handle = await realOpen(target, flags, ...args);
+        handle.write = async () => {
+          assert.deepEqual(await readFile(first), next1);
+          await exhaust();
+          throw Object.assign(new Error('write failed'), { code: 'EIO' });
+        };
+        return handle;
+      }
       if (target === second && flags === 'r+' && !held.length) {
-        assert.deepEqual(await readFile(first), next1);
-        if (mode === 'edit' || mode === 'mid-read') held.push(await realOpen(first, 'r+'));
-        await assert.rejects(async () => {
-          for (;;) held.push(await realOpen(first, 'r'));
-        }, { code: 'EMFILE' });
+        if (mode !== 'direct') assert.deepEqual(await readFile(first), next1);
+        if (mode === 'stale') await fs.rename(configPath + '.next', configPath);
+        await exhaust();
       }
       const handle = await realOpen(target, flags, ...args);
-      if (tail && !held.length && target === first && flags === 'r+') {
-        // The page only exists once publication extends the file.
-        const write = handle.write.bind(handle);
-        handle.write = async (...args) => {
+      if (target !== first || flags !== 'r+') return handle;
+      const write = handle.write.bind(handle);
+      const read = handle.read.bind(handle);
+      const truncate = handle.truncate.bind(handle);
+      if (!held.length) {
+        if (point) handle.write = async (...args) => {
           const result = await write(...args);
           if (args[3] + result.bytesWritten === next1.length) await startEditor();
           return result;
         };
+        return handle;
       }
-      if (mode === 'stale' && held.length && target === first && !switched) {
-        // Switch after the guarded open checks the preference, with no spare FD.
-        await fs.rename(configPath + '.next', configPath);
-        switched = true;
-      }
-      if (mode !== 'stale' && held.length && target === first && flags === 'r+') {
-        if (mode === 'mid-read' || mapped) {
-          const read = handle.read.bind(handle);
-          handle.read = async (buffer, offset, length, position) => {
-            // Skip the initial whole-file check and edit an already scanned page.
-            if (!edited && position === 3 * cut && (mode === 'mapped' ? ++scans === 2 : short)) {
-              if (mapped) {
-                const before = await handle.stat({ bigint: true });
-                editor.stdin.write('go\\n');
-                assert.equal((await lines.next()).value, 'edited');
-                const after = await handle.stat({ bigint: true });
-                assert.equal(after.mtimeNs, before.mtimeNs);
-                assert.equal(after.ctimeNs, before.ctimeNs);
-                const probe = Buffer.alloc(4);
-                await held[0].read(probe, 0, 4, 70000);
-                assert.equal(probe.toString(), 'EDIT');
-              } else {
-                await held[0].write('EDIT', 70000);
-                // Make the timestamp change deterministic even within one filesystem tick.
-                await held[0].utimes(1, 1);
-              }
-              edited = true;
-              expected.write('EDIT', 70000);
-            }
-            return read(buffer, offset, length, position);
-          };
+      handle.read = async (buffer, offset, length, position) => {
+        if (direct && length > cut) {
+          shortReads++;
+          length = cut;
         }
-        if (mode === 'mapped') return handle;
-        const write = handle.write.bind(handle);
-        handle.write = async (buffer, offset, length, position) => {
-          if (short) return write(buffer, offset, length, position);
-          const result = await write(buffer, offset, cut, position);
-          assert.equal(result.bytesWritten, cut);
-          original1.copy(expected, 0, 0, cut);
-          if (mode === 'edit') {
-            await held[0].write('EDIT', 70000);
-            expected.write('EDIT', 70000);
-          } else if (mode === 'switch') {
-            await fs.rename(configPath + '.next', configPath);
-          }
-          short = true;
-          return result;
-        };
-      }
+        const result = await read(buffer, offset, length, position);
+        if (length > cut && position === 0 && point === 'compare') await edit();
+        if (tail && length > cut && position === original1.length) {
+          comparedTail = true;
+          if (point === 'tail') await edit();
+        }
+        return result;
+      };
+      handle.write = async (buffer, offset, length, position) => {
+        mutations++;
+        if (point === 'retry' && !position) return write(buffer, offset, cut, position);
+        if (point === 'write' || point === 'retry') await edit();
+        return write(buffer, offset, length, position);
+      };
+      handle.truncate = async size => {
+        mutations++;
+        if (point === 'truncate') await edit();
+        return truncate(size);
+      };
       return handle;
     });
-
     syncBuiltinESMExports();
+    const save = () => saveLocalMedia({ model: 'mock', outputs }, first);
     let failure;
     try {
-      if (mapped && !tail) await startEditor();
-      await assert.rejects(writer.run(() => saveLocalMedia({ model: 'mock', outputs }, first)), error => {
-        failure = error;
-        return error.code === 'EMFILE';
-      });
-      assert.ok(held.length);
+      if (mode === 'shorter' && (await fs.statfs(first)).type === 0x01021994) {
+        // The guard must leave the mapped inode untouched even before any writes.
+        await startEditor();
+        const statfs = fs.statfs;
+        mock.method(fs, 'statfs', async target => {
+          held.push(await realOpen(first, 'r'));
+          await edit();
+          return statfs(target);
+        });
+        syncBuiltinESMExports();
+        await assert.rejects(writer.run(save), error => /cannot safely shorten/i.test(error.cause.message));
+        assert.ok(edited);
+        original1.write('EDIT', editOffset);
+        assert.deepEqual(await readFile(first), original1);
+        assert.deepEqual(await readFile(second), original2);
+      } else {
+        await assert.rejects(direct ? save() : writer.run(save), error => {
+          failure = error;
+          return error.code === (mode === 'short-read' ? 'EIO' : 'EMFILE');
+        });
+        assert.ok(held.length);
+        // If rollback stopped before the old hook, the mapping must still be live.
+        if (point && !edited) await edit();
+      }
     } finally {
       editor?.kill();
-      hook.mock.restore();
+      mock.restoreAll();
       syncBuiltinESMExports();
       for (const handle of held) await handle.close();
     }
     assert.deepEqual(await readFile(second), original2);
-    if (mapped) assert.ok(edited);
-    if (mode !== 'mapped') assert.ok(mode === 'stale' ? switched : short);
-    if (!mode.startsWith('restore')) {
+    if (direct) {
+      if (mode === 'short-read') assert.ok(shortReads > 0);
+      assert.doesNotMatch(failure.message, /rollback failed/i);
+      assert.ok((await readFile(first)).equals(original1));
+      assert.deepEqual((await readdir(libraryDir)).sort(), ['frame-2.png', 'frame.png']);
+      await failure.retrySave();
+      assert.deepEqual(await readFile(first), next1);
+      assert.deepEqual(await readFile(second), next2);
+    } else if (failure) {
       const actual = await readFile(first);
-      if (mapped || mode === 'edit' || mode === 'mid-read') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
-      assert.equal(actual[cut], next1[cut]);
+      if (point) assert.equal(actual.toString('ascii', editOffset, editOffset + 4), 'EDIT');
+      assert.equal(mutations, 0);
       assert.deepEqual(actual, expected);
       assert.match(failure.message, /rollback failed.*backups/i);
       const stage = (await readdir(libraryDir)).find(name => name.startsWith('.opentv-media-'));
-      assert.ok(stage);
+      assert.ok(stage && failure.message.includes(stage));
       assert.deepEqual(await readFile(join(libraryDir, stage, '0.old')), original1);
       assert.deepEqual(await readFile(join(libraryDir, stage, '1.old')), original2);
-    } else {
-      assert.deepEqual(await readFile(first), original1);
-      assert.doesNotMatch(failure.message, /rollback failed/i);
-      assert.deepEqual((await readdir(libraryDir)).sort(), ['frame-2.png', 'frame.png']);
-
-      await writer.run(() => failure.retrySave());
-      assert.deepEqual(await readFile(first), next1);
-      assert.deepEqual(await readFile(second), next2);
-      assert.deepEqual((await readdir(libraryDir)).sort(), ['frame-2.png', 'frame.png']);
     }
   `;
   await run('sh', [
-    '-c', 'ulimit -n 64 && exec "$0" --experimental-strip-types --input-type=module -e "$1" "$2" "$3"',
-    process.execPath, childScript, dir, mode,
+    '-c', 'ulimit -n 64 && exec "$0" --experimental-strip-types --input-type=module -e "$1" "$2" "$3" "$4"',
+    process.execPath, childScript, dir, mode, point,
   ], { timeout: 30_000, env: { ...rawProcessEnv(), HOME: isolatedHome, USERPROFILE: isolatedHome } });
 }

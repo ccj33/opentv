@@ -13,6 +13,6 @@ export function assertActiveLibrary() {
   activeWriter.getStore()?.assertCurrent();
 }
 
-export function libraryRollbackGuard() {
-  return activeWriter.getStore()?.rollbackGuard() ?? assertActiveLibrary;
+export function hasActiveLibrary() {
+  return activeWriter.getStore() !== undefined;
 }

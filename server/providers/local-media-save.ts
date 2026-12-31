@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, stat as statDirectory, unlink, writeFile } from '../projects/project-files.ts';
-import { assertActiveLibrary, libraryRollbackGuard } from '../projects/library-scope.ts';
+import { assertActiveLibrary, hasActiveLibrary } from '../projects/library-scope.ts';
 import { renameWithRetry } from '../rename-with-retry.ts';
 import { extractCrossProcessLockKeys, MEDIA_LOCK_TIMEOUT_MS, withCrossProcessMediaLocks, withMediaRollbackPriority } from './local-media-locks.ts';
 import type { MediaGenerationResult } from './store.ts';
@@ -126,8 +126,7 @@ async function wrBytes(fd: FileHandle, d: Buffer, pos: number, prog?: (n: number
   }
 }
 
-async function ckBytes(fd: FileHandle, d: Buffer, pos = 0) {
-  const c = Buffer.allocUnsafe(Math.min(d.length, C0));
+async function ckBytes(fd: FileHandle, d: Buffer, pos = 0, c = Buffer.allocUnsafe(Math.min(d.length, C0))) {
   for (let o = 0; o < d.length;) {
     const { bytesRead: n } = await fd.read(c, 0, Math.min(c.length, d.length - o), pos + o);
     if (!n || !c.subarray(0, n).equals(d.subarray(o, o + n))) throw new Error(EDITED);
@@ -212,13 +211,10 @@ async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, 
   await onFd(exp, fd => ckBytes(fd, buf.subarray(0, w)));
   if (!tr && !mis) await rd(w, ps, (b, p) => onFd(exp, fd => ckBytes(fd, b, p)));
   // Dirty MAP_SHARED stores can leave both timestamps unchanged. Recheck each
-  // overwrite or cut in one bounded read. Without locks a writer can still
+  // overwrite or cut, allowing short reads. Without locks a writer can still
   // race the final comparison and the mutation.
   const pending = Buffer.allocUnsafe(Math.min(w, C1));
-  const compare = async (fd: FileHandle, pos: number, en: number) => {
-    const { bytesRead } = await fd.read(pending, 0, en - pos, pos);
-    if (bytesRead !== en - pos || !pending.subarray(0, bytesRead).equals(buf.subarray(pos, en))) throw new Error(ROLLBACK_CHANGED);
-  };
+  const compare = (fd: FileHandle, pos: number, en: number) => ckBytes(fd, buf.subarray(pos, en), pos, pending);
   let cur = exp;
   await rd(0, restore, (b, p) => onFd(cur, async (fd, check) => {
     const en = Math.min(p + b.length, w);
@@ -270,21 +266,19 @@ async function rb1fd(f: Dest, ps: number, big: boolean, bak: string, w: number, 
   await runRb(f, ps, big, w, tr, exp, sz, mis, app, async (st, en, visit) => {
     for (let p = st; p < en; p += C1) await visit(await rdSlice(bak, ps, p, Math.min(p + C1, en)), p);
   }, async (s, fn) => {
-    const check = libraryRollbackGuard();
-    await withExisting(f.target, s, fd => fn(fd, check), openRetry, check);
+    await withExisting(f.target, s, fd => fn(fd, assertActiveLibrary), openRetry);
     assertActiveLibrary();
   });
 }
 
-async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo[], chkLib: ChkLib = assertActiveLibrary, wBak?: WithBak) {
+async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo[], chkLib: ChkLib, wBak: WithBak, ot: OpenFn) {
   const buf = f.buffer;
   const len = buf.length;
   const ps = Number(prev.size);
   const big = 'ctimeNs' in prev && prev.ctimeNs !== undefined;
   let w = 0, tr = false, mis = false;
   let aft: FileStats | undefined;
-  undo.push(async () => {
-    if (!w && !tr) return;
+  const restore = async () => {
     if (!aft) throw new Error('Cannot verify the partially written file.');
     const es = tr ? w : Math.max(ps, w);
     const as = Number(aft.size);
@@ -303,9 +297,9 @@ async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo
         await runRb(f, ps, big, w, tr, exp, sz, mis, app, (s, e, v) => rdBak(b, s, e, v), (_s, fn) => fn(fd, assertActiveLibrary));
       });
     } catch (e) {
-      if (!ent && (isFdErr(e) || eCode(e) === 'library_stale')) {
+      if (!ent && eCode(e) === 'library_stale') {
         if (src) { const cl = src; src = undefined; await closeQuiet(cl, 'Could not close the media backup descriptor before single-descriptor rollback.'); }
-        if (!isFdErr(e)) assertActiveLibrary();
+        assertActiveLibrary();
         await rb1fd(f, ps, big, bakP, w, tr, exp, sz, mis, app);
         return;
       }
@@ -313,7 +307,7 @@ async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo
     } finally {
       if (src) await src.close();
     }
-  });
+  };
   await withExisting(f.target, prev, async (fd, bak) => {
     try {
       let db: Buffer | undefined, bb: Buffer | undefined;
@@ -361,10 +355,11 @@ async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo
         await ckSz(fd, big, len);
       }
     } finally {
+      if (w || tr) undo.push(restore);
       aft = await statOf(fd, big);
     }
     await guards(f.target, aft).beforeRename();
-  }, open, chkLib, f.savedPath, wBak);
+  }, ot, chkLib, f.savedPath, wBak);
 }
 
 function undoNewFile(f: Dest, nx: string, st: FileStats) {
@@ -450,11 +445,25 @@ async function publish(outs: Dest[], resv: ReadonlySet<string>) {
         return (async () => { await dRes(); assertActiveLibrary(); await aRes(); return true; })();
       }
     };
-    // Hold one descriptor before mutating any destination so rollback still has
-    // a guaranteed descriptor slot if the process hits EMFILE mid-batch.
-    await aRes();
     const undo: Undo[] = [];
+    // Direct pairs can pin the second destination as the reserve while writing
+    // the first. An exhausted second open then needs no rollback. Library saves
+    // need the backup reserve for preference checks and publication reads.
+    const next = files[1];
+    let second: FileHandle | undefined;
+    const openDestination: OpenFn = async (target, flags) => {
+      if (!second || target !== next.target) return open(target, flags);
+      // The first handle has closed. Reuse its slot for the backup reserve.
+      // withExisting checks the pinned handle and path before using it.
+      await aRes();
+      const handle = second;
+      second = undefined;
+      return handle;
+    };
     try {
+      if (files.length === 2 && files[0].previous && next.previous && !hasActiveLibrary()) {
+        second = await open(next.target, 'r+');
+      } else await aRes();
       for (const f of files) {
         const ck = guards(f.target, f.previous);
         const bRen = async () => {
@@ -471,21 +480,32 @@ async function publish(outs: Dest[], resv: ReadonlySet<string>) {
             try { await v(s, had); } finally { await s.close(); }
             if (had) await aRes();
           };
-          await updateExisting(f, f.previous, f.backup, undo, cLib, wBak);
+          await updateExisting(f, f.previous, f.backup, undo, cLib, wBak, openDestination);
         } else {
           await renameWithRetry(f.next, f.target, { ...ck, assertLocked: cLib, beforeRename: bRen });
           undo.push(() => undoNewFile(f, f.next, f.staged));
         }
       }
     } catch (e) {
+      if (second) await closeQuiet(second, 'Could not close the second media destination.');
       await withMediaRollbackPriority(async () => {
         await dRes();
+        // A dirty shared mapping can change after any check, even without a
+        // timestamp change. Renaming a private backup would break hard links,
+        // ownership and ACLs. On exhaustion leave every published inode in place.
+        if (isFdErr(e) && undo.length) { keep = true; return; }
         for (const r of undo.reverse()) {
           // Never delete the remaining originals when a restore itself fails.
-          try { await r(); } catch { keep = true; }
+          try { await r(); } catch (error) {
+            keep = true;
+            if (isFdErr(error)) break;
+          }
         }
       });
-      if (keep) throw new RollbackError('Media rollback failed. The destination may be incomplete. Check .opentv-media- folders in the output or system temporary directory for backups.', { cause: e });
+      if (keep) {
+        const folders = [...stgs.values()].map(d => path.basename(d)).join(', ');
+        throw new RollbackError(`Media rollback failed. The destination may be incomplete. Check ${folders} in the output or system temporary directory for backups.`, { cause: e });
+      }
       throw e;
     }
   } finally {
