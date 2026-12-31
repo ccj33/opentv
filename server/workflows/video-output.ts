@@ -7,7 +7,7 @@ import type { ProviderGatewayLike } from './executor.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, CanvasNodeData, NodeTake, VideoOrder, WorkflowJob } from '../../shared/types.ts';
 import { emitEvent } from '../events.ts';
 import type { ProjectAccess } from '../projects/source-access.ts';
-import { takeFingerprints } from './run-review.ts';
+import { captureRunInputs, fingerprint, takeFingerprints } from './run-review.ts';
 import { changedSettings } from './node-status.ts';
 import { ffmpegMedia } from '../media/ffmpeg.ts';
 import { toAssetRef } from '../projects/asset-paths.ts';
@@ -86,6 +86,28 @@ export async function saveVideoOutputs(
   return { outputAssets: savedRefs, outputMetadataSource: measured ? 'file' as const : undefined };
 }
 
+async function recoveredInput(store: ProjectStore, projectId: string, order: VideoOrder,
+  batch: NonNullable<VideoOrder['batch']>, access?: ProjectAccess) {
+  const stored = batch.submittedFingerprint ?? batch.inputFingerprint;
+  if (batch.submittedFingerprint && requestedVideoSettings(order)?.resolution !== '') return stored;
+  try {
+    const project = await store.getProject(projectId);
+    const canvas = await store.readCanvas(project, order.canvasId);
+    const node = canvas.nodes.find(item => item.id === order.nodeId);
+    if (!node || (batch.submittedFingerprint && node.data.resolution === undefined)) return stored;
+    const snapshot = await captureRunInputs(store, project, canvas, node, access);
+    // Older receipts only identify the draft. Verify it before applying the dispatched settings.
+    if (!batch.submittedFingerprint && fingerprint(snapshot) === batch.inputFingerprint) return fingerprint(snapshot, order.take);
+    // When both settings were omitted, a resolution edit can put it before duration.
+    // Verify the omission, then overlay the take in the canvas's existing key order.
+    const omitted = { ...snapshot.inputs, durationSec: undefined, resolution: undefined };
+    if (fingerprint({ ...snapshot, inputs: omitted }) === batch.inputFingerprint) return fingerprint(snapshot, order.take);
+  } catch {
+    // fail-open: unavailable inputs must not prevent delivery of the original result.
+  }
+  return stored;
+}
+
 export async function prepareRestoredVideo(store: ProjectStore, projectId: string, order: VideoOrder,
   result: Pick<NodeTake, 'outputAssets' | 'outputMetadataSource' | 'inputFingerprint'>,
   { prior, historyOnly }: { prior?: AssetRef[]; historyOnly: boolean }, access?: ProjectAccess) {
@@ -95,7 +117,7 @@ export async function prepareRestoredVideo(store: ProjectStore, projectId: strin
   const batch = order.batch;
   const fingerprints = !historyOnly && !result.inputFingerprint && !order.take.inputFingerprint &&
     batch?.inputFingerprint && batch.index + 1 === batch.total && outputs?.length === batch.total
-    ? await takeFingerprints(store, projectId, batch.submittedFingerprint ?? batch.inputFingerprint, outputs, access)
+    ? await takeFingerprints(store, projectId, await recoveredInput(store, projectId, order, batch, access), outputs, access)
       // fail-open: an unreadable file disables reuse without preventing recovery.
       .catch(() => undefined)
     : undefined;

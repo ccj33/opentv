@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { takeFingerprints } from '../server/workflows/run-review.ts';
 import { setup } from './fixtures/media-retry.ts';
@@ -70,11 +72,21 @@ for (const revertImage of [false, true]) {
   });
 }
 
-async function interruptVideo(f: Awaited<ReturnType<typeof setup>>) {
-  f.state.pollFailure = { status: 401, body: {} };
+async function interruptVideo(f: Awaited<ReturnType<typeof setup>>, count = 1, legacy = false) {
+  f.state.onVideoAccepted = () => {
+    if (f.keys().length === count) f.state.pollFailure = { status: 401, body: {} };
+  };
   assert.ok(!(await f.submit()).ok);
-  f.state.pollFailure = undefined;
-  return (await f.store.getProject(f.args[0])).videoOrders![0];
+  f.state.onVideoAccepted = f.state.pollFailure = undefined;
+  const project = await f.store.getProject(f.args[0]);
+  const order = project.videoOrders!.at(-1)!;
+  assert.equal(order.batch?.index, count - 1);
+  if (legacy) {
+    assert.ok(order.batch?.submittedFingerprint);
+    for (const item of project.videoOrders!) delete item.batch!.submittedFingerprint;
+    await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
+  }
+  return order;
 }
 
 for (const [setting, initial, edit, revert] of [
@@ -109,6 +121,61 @@ for (const [setting, initial, edit, revert] of [
     assert.deepEqual(completed.takeHistory, recovered.takeHistory);
   });
 }
+
+for (const count of [1, 2]) {
+  for (const [scenario, initial, legacy] of [
+    ['resolution edited first', { durationSec: undefined, resolution: undefined }, false],
+    ['legacy omitted resolution', { resolution: undefined }, true],
+    ['legacy omitted duration', { durationSec: undefined, resolution: '720p' }, true],
+    ['legacy gateway defaults', { durationSec: 8, resolution: '4K' }, true],
+  ] as const) {
+    test(`reverting recovered video settings reuses ${count} output(s) with ${scenario}`, async t => {
+      const f = await setup(t, 'video', count);
+      const [id, , shot] = f.args;
+      await f.store.updateNode(...f.args, { data: initial });
+      const order = await interruptVideo(f, count, legacy);
+      const { editor, canvasSaves, reopen } = await openEditor(t, f);
+      const edit = async () => {
+        editor.updateNode(shot, { resolution: '1080p' }, true, true);
+        assert.ok(await canvasSaves.flushAll());
+      };
+      if (!legacy) {
+        await edit();
+        if (count === 2) {
+          editor.updateNode(shot, { durationSec: 10 }, true, true);
+          assert.ok(await canvasSaves.flushAll());
+        }
+      }
+      await f.reopen().recoverVideoOrder(id, order.id);
+      const recovered = (await reopen()).nodes[0].data;
+      assert.partialDeepStrictEqual(recovered, {
+        durationSec: !legacy && count === 2 ? 10 : 5, resolution: legacy ? '720p' : '1080p', stale: !legacy,
+      });
+      assert.equal(recovered.outputAssets?.length, count);
+      if (legacy) await edit();
+      editor.updateNode(shot, { resolution: '720p', durationSec: 5 }, true, true);
+      assert.ok(await canvasSaves.flushAll());
+      await reopen();
+      await editor.runStaleNodes();
+      const completed = (await reopen()).nodes[0].data;
+      assert.deepEqual([f.keys().length, completed.takeHistory?.length], [count, count]);
+      assert.equal(completed.stale, false);
+      assert.deepEqual(completed.takeHistory, recovered.takeHistory);
+    });
+  }
+}
+
+test('legacy video recovery does not bind an edited prompt to the submitted take', async t => {
+  const f = await setup(t, 'video', 1);
+  const [id, cid] = f.args;
+  await f.store.updateNode(...f.args, { data: { resolution: undefined } });
+  const order = await interruptVideo(f, 1, true);
+  await f.store.updateNode(...f.args, { data: { prompt: 'edited' } });
+  await f.reopen().recoverVideoOrder(id, order.id);
+  const data = (await f.store.getCanvas(id, cid)).nodes[0].data;
+  const expected = await takeFingerprints(f.store, id, order.batch!.inputFingerprint, data.outputAssets!, undefined);
+  assert.partialDeepStrictEqual(data.takeHistory![0], expected);
+});
 
 for (const quick of [true, false]) {
   test('recovered video survives reverting ' + (quick ? 'before autosave' : 'the prompt last'), async t => {
