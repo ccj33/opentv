@@ -13,6 +13,6 @@ export function assertActiveLibrary() {
   activeWriter.getStore()?.assertCurrent();
 }
 
-export function hasActiveLibrary() {
-  return activeWriter.getStore() !== undefined;
+export function activeLibraryWriter() {
+  return activeWriter.getStore();
 }

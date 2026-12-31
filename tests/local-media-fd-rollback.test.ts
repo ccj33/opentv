@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { rawProcessEnv } from '../server/providers/store.ts';
-import { FD_BUDGET_HELPERS } from './local-media-fd-fixture.ts';
+import { FD_BUDGET_HELPERS, shorteningDir } from './local-media-fd-fixture.ts';
 
 const run = promisify(execFile);
 
 test('saveLocalMedia preserves originals and cause error when closing the reserve handle fails', async t => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media reserve-close-eio-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'media reserve-close-eio-');
+  if (!dir) return;
   const childScript = `
     import assert from 'node:assert/strict';
     import fs from 'node:fs/promises';
@@ -157,8 +157,8 @@ test('saveLocalMedia preserves originals and cause error when closing the reserv
 test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back within a five-descriptor budget', {
   skip: process.platform !== 'linux' && process.platform !== 'win32',
 }, async t => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-5fd-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'media library-5fd-');
+  if (!dir) return;
   const isolatedHome = join(dir, 'home');
   const locksDir = join(dir, 'locks');
   await mkdir(isolatedHome, { recursive: true });
@@ -326,8 +326,8 @@ test('saveLocalMedia with a configured LibraryWriter succeeds and rolls back wit
 test('saveLocalMedia preserves external edits made while reopening the rollback reserve under five descriptors', {
   skip: process.platform !== 'linux' && process.platform !== 'win32',
 }, async t => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-reopen-edit-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'media library-reopen-edit-');
+  if (!dir) return;
   const isolatedHome = join(dir, 'home');
   const locksDir = join(dir, 'locks');
   await mkdir(isolatedHome, { recursive: true });

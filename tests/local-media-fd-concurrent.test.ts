@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { rawProcessEnv } from '../server/providers/store.ts';
-import { FD_BUDGET_HELPERS } from './local-media-fd-fixture.ts';
+import { FD_BUDGET_HELPERS, shorteningDir } from './local-media-fd-fixture.ts';
 
 const run = promisify(execFile);
 
@@ -376,8 +376,15 @@ test('saveLocalMedia detects an ordinary staging edit that preserves size and mt
         } finally {
           fsSync.closeSync(fd);
         }
-        fsSync.utimesSync(first, before.atimeMs / 1000, before.mtimeMs / 1000);
-        const after = fsSync.statSync(first);
+        // The copy and edit can share a filesystem clock tick.
+        let after;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          fsSync.utimesSync(first, before.atimeMs / 1000, before.mtimeMs / 1000);
+          after = fsSync.statSync(first);
+          if (after.ctimeMs !== before.ctimeMs) break;
+          await new Promise(resolve => setTimeout(resolve, 2));
+        }
+        assert.notEqual(after.ctimeMs, before.ctimeMs);
         assert.equal(after.size, before.size);
         assert.equal(after.mtimeMs, before.mtimeMs);
       }
@@ -417,8 +424,8 @@ test('saveLocalMedia detects an ordinary staging edit that preserves size and mt
 test('saveLocalMedia preserves concurrent appends across equal-length, shorter, and longer replacements under five descriptors', {
   skip: process.platform !== 'linux' && process.platform !== 'win32',
 }, async t => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media concurrent-append-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'media concurrent-append-');
+  if (!dir) return;
   const isolatedHome = join(dir, 'home');
   const locksDir = join(dir, 'locks');
   await mkdir(isolatedHome, { recursive: true });
@@ -813,8 +820,8 @@ test('saveLocalMedia preserves a 4-byte external truncate-and-rewrite during a 4
 test('saveLocalMedia preserves concurrent same-size edits to already-scanned chunks during the final tail scan', {
   skip: process.platform !== 'linux' && process.platform !== 'win32',
 }, async t => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media tail-scan-edit-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'media tail-scan-edit-');
+  if (!dir) return;
   const isolatedHome = join(dir, 'home');
   const locksDir = join(dir, 'locks');
   await mkdir(isolatedHome, { recursive: true });

@@ -1,3 +1,25 @@
+import { mkdtemp, realpath, rm, statfs } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { TestContext } from 'node:test';
+
+// Shorter replacements are rejected before publication on Linux tmpfs and ramfs.
+export async function shorteningDir(t: TestContext, prefix: string) {
+  for (const base of new Set([tmpdir(), process.cwd()])) {
+    if (process.platform === 'linux') {
+      const { type } = await statfs(base);
+      if (type === 0x01021994 || type === 0x858458f6) continue;
+    }
+    const dir = await mkdtemp(join(base, prefix)).catch(error => {
+      if (!['EROFS', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    });
+    if (!dir) continue;
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    return realpath(dir);
+  }
+  t.skip('No writable filesystem supports shortening local media');
+}
+
 export const FD_BUDGET_HELPERS = `
     function installFdBudget(budget, configPath, hooks = {}) {
       let openFds = 0;

@@ -33,10 +33,10 @@ export function identifyLibrary(dir: string) {
 
 type Root = ReturnType<typeof identifyLibrary>;
 
-export function verifyLibrary(location: ProjectsLocation, inspectPending = false) {
+export function verifyLibrary(location: ProjectsLocation, inspectPending = false, fd?: number) {
   const { source, dir, configPath, revision, activeId } = location;
   if (source === 'default' || source === 'config') {
-    const saved = readPreference(configPath, inspectPending);
+    const saved = readPreference(configPath, inspectPending, fd);
     if (source === 'default' ? saved : !saved?.ok || !sameProjectRoot(saved.dir, dir) ||
         revision !== saved.revision || activeId !== saved.activeId || location.volumeId !== saved.volumeId) throw new LibraryError('library_stale');
     if (saved?.ok) {
@@ -172,11 +172,15 @@ export class LibraryWriter {
     }
   }
 
+  get preferenceFile() {
+    return this.preference.source === 'config' ? this.preference.configPath : undefined;
+  }
+
   // Initialization is the only operation allowed to create the root. Once
   // opened, even a watcher or a caller outside HTTP must verify the binding.
-  assertCurrent() {
+  assertCurrent(preferenceFd?: number) {
     const { dir } = this.location;
-    const saved = verifyLibrary(this.preference);
+    const saved = verifyLibrary(this.preference, false, preferenceFd);
     if (!saved && !this.identity) mkdirSync(dir, { recursive: true });
     const root = saved && this.location === this.preference ? saved : identifyLibrary(dir);
     if ((saved && root !== saved && !sameIdentity(saved, root)) ||

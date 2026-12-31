@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from 'node:fs';
+import { fstatSync, lstatSync, readFileSync, readSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { desktopEnvironment } from '../../shared/api-environment.ts';
@@ -63,7 +63,23 @@ function validRoot(root: unknown, fields: string[]): root is ProjectRoot {
   return ['id', 'volumeId', ...fields].every(key => !(key in root) || typeof Reflect.get(root, key) === 'string');
 }
 
-export function readPreference(configPath: string, inspectPending = false): ProjectsLocation | LocationError | undefined {
+// Positional reads let a batch revalidate the full preference with no spare
+// descriptor. A rename must invalidate the handle even if its bytes still match.
+function readPinnedPreference(file: string, fd: number) {
+  const info = fstatSync(fd, { bigint: true });
+  const bytes = Buffer.allocUnsafe(Number(info.size));
+  for (let offset = 0; offset < bytes.length;) {
+    const n = readSync(fd, bytes, offset, bytes.length - offset, offset);
+    if (!n) throw new Error('Incomplete project preference.');
+    offset += n;
+  }
+  const current = lstatSync(file, { bigint: true });
+  if (!info.ino || current.ino !== info.ino || current.dev !== info.dev || current.size !== info.size ||
+      current.ctimeNs !== info.ctimeNs || current.mtimeNs !== info.mtimeNs) throw new Error('Project preference changed.');
+  return bytes.toString('utf8');
+}
+
+export function readPreference(configPath: string, inspectPending = false, fd?: number): ProjectsLocation | LocationError | undefined {
   const invalid = (errorCode: LocationError['errorCode']): LocationError => ({
     ok: false, errorCode, configPath, source: 'config', message: `Cannot load projects-location.json (${errorCode}).`,
   });
@@ -75,7 +91,7 @@ export function readPreference(configPath: string, inspectPending = false): Proj
       return;
     }
     if (!info.isFile()) return invalid('read_error');
-    text = readFileSync(configPath, 'utf8');
+    text = fd === undefined ? readFileSync(configPath, 'utf8') : readPinnedPreference(configPath, fd);
   } catch {
     return invalid('read_error');
   }

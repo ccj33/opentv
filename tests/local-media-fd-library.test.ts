@@ -1,9 +1,12 @@
+import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, statfs } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, readdir, realpath, rm, statfs, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
+import { saveLocalMedia } from '../server/providers/local-media-save.ts';
 import { rawProcessEnv } from '../server/providers/store.ts';
 
 const run = promisify(execFile);
@@ -13,10 +16,59 @@ test('direct save keeps both originals and allows retry on EMFILE', options,
   t => exhaustDescriptors(t, 'direct'));
 test('direct rollback accepts 64 KiB destination reads and allows retry after a second write failure', options,
   t => exhaustDescriptors(t, 'short-read'));
-test('configured library retains both backups when the second open exhausts ulimit -n 64', options,
+test('configured library keeps both originals and allows retry when the second open exhausts ulimit -n 64', options,
   t => exhaustDescriptors(t, 'clean'));
+test('configured library rolls back with no free descriptors after publication', options,
+  t => exhaustDescriptors(t, 'rollback'));
 test('configured library retains backups when the preference changes at exhaustion', options,
   t => exhaustDescriptors(t, 'stale'));
+test('configured library retains backups when the preference is edited in place', options,
+  t => exhaustDescriptors(t, 'in-place'));
+test('configured library retains backups when the root is replaced', options,
+  t => exhaustDescriptors(t, 'replaced'));
+
+test('a mixed three-file batch restores a partial last write without reopening any file', options, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media mixed-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const [first, second, third] = ['frame.png', 'frame-2.png', 'frame-3.png'].map(name => join(dir, name));
+  const original = Buffer.alloc(100, 1);
+  await writeFile(second, original);
+  await writeFile(third, original);
+  const outputs = [2, 3, 4].map(value => ({ buffer: Buffer.alloc(100, value), mimeType: 'image/png' }));
+  let publishing = false;
+  let reopens = 0;
+  let partial = false;
+  const { open, rename } = fs;
+  t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+    await rename(...args);
+    if (args[1] === first) publishing = true;
+  });
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+    if (publishing) {
+      reopens++;
+      throw Object.assign(new Error('descriptor limit'), { code: 'ENFILE' });
+    }
+    const handle = await open(...args);
+    if (args[0] === third) {
+      const write = handle.write.bind(handle);
+      t.mock.method(handle, 'write', async (data: Buffer, offset: number, length: number, position: number) => {
+        if (data !== outputs[2].buffer) return write(data, offset, length, position);
+        if (offset) throw Object.assign(new Error('write failed'), { code: 'EIO' });
+        partial = true;
+        return write(data, offset, 37, position);
+      });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  await assert.rejects(saveLocalMedia({ modelId: 'local', providerId: 'local', outputs }, first), { code: 'EIO' });
+  assert.ok(partial);
+  assert.equal(reopens, 0);
+  assert.deepEqual(await readFile(second), original);
+  assert.deepEqual(await readFile(third), original);
+  assert.deepEqual((await readdir(dir)).sort(), ['frame-2.png', 'frame-3.png']);
+});
 
 const mappedOptions = { skip: process.platform !== 'linux' || spawnSync('python3', ['--version']).status !== 0 };
 test('descriptor exhaustion preserves shared mappings and recoverable originals', mappedOptions, async t => {
@@ -34,7 +86,7 @@ test('descriptor exhaustion preserves shared mappings and recoverable originals'
     covered.add(info.type);
     for (const size of ['shorter', 'equal', 'longer']) {
       // On tmpfs the shorter save stops before rollback is reachable.
-      const points = ['exhaustion'];
+      const points = ['exhaustion', 'held'];
       if (size !== 'shorter' || info.type !== 0x01021994) points.push('compare', 'write', 'retry');
       if (size === 'longer') points.push('tail', 'identity', 'truncate');
       for (const point of points) {
@@ -65,6 +117,7 @@ async function exhaustDescriptors(t: TestContext, mode: string, point = '', base
     import { saveLocalMedia } from './server/providers/local-media-save.ts';
 
     const [root, mode, point] = process.argv.slice(1);
+    const changed = ['stale', 'in-place', 'replaced'].includes(mode);
     const direct = mode === 'direct' || mode === 'short-read';
     const libraryDir = join(root, 'projects');
     const locksDir = join(root, 'locks');
@@ -151,21 +204,33 @@ async function exhaustDescriptors(t: TestContext, mode: string, point = '', base
       await assert.rejects(async () => {
         for (;;) held.push(await realOpen(first, 'r'));
       }, { code: 'EMFILE' });
-      if (point === 'exhaustion') await edit();
+      if (point === 'exhaustion' || point === 'held') await edit();
     }
+    // Keep the reserve-reopen races on the sequential path.
+    let forceSequential = Boolean(point) && point !== 'held';
     mock.method(fs, 'open', async (target, flags, ...args) => {
-      if (mode === 'short-read' && target === second && flags === 'r+') {
+      if (forceSequential && target === first && flags === 'r+') {
+        forceSequential = false;
+        throw Object.assign(new Error('descriptor limit'), { code: 'ENFILE' });
+      }
+      if ((point === 'held' || changed || mode === 'short-read' || mode === 'rollback') && target === second && flags === 'r+') {
         const handle = await realOpen(target, flags, ...args);
         handle.write = async () => {
           assert.deepEqual(await readFile(first), next1);
+          if (mode === 'stale') await fs.rename(configPath + '.next', configPath);
+          if (mode === 'in-place') await writeFile(configPath, JSON.stringify({ ...config, revision: 2 }));
           await exhaust();
-          throw Object.assign(new Error('write failed'), { code: 'EIO' });
+          if (mode === 'replaced') {
+            await fs.rename(libraryDir, libraryDir + '.moved');
+            await mkdir(libraryDir);
+          }
+          throw Object.assign(new Error('write failed'), { code: changed || point === 'held' ? 'EMFILE' : 'EIO' });
         };
         return handle;
       }
       if (target === second && flags === 'r+' && !held.length) {
-        if (mode !== 'direct') assert.deepEqual(await readFile(first), next1);
-        if (mode === 'stale') await fs.rename(configPath + '.next', configPath);
+        if (point) assert.deepEqual(await readFile(first), next1);
+        else assert.deepEqual(await readFile(first), original1);
         await exhaust();
       }
       const handle = await realOpen(target, flags, ...args);
@@ -173,14 +238,6 @@ async function exhaustDescriptors(t: TestContext, mode: string, point = '', base
       const write = handle.write.bind(handle);
       const read = handle.read.bind(handle);
       const truncate = handle.truncate.bind(handle);
-      if (!held.length) {
-        if (point) handle.write = async (...args) => {
-          const result = await write(...args);
-          if (args[3] + result.bytesWritten === next1.length) await startEditor();
-          return result;
-        };
-        return handle;
-      }
       handle.read = async (buffer, offset, length, position) => {
         if (direct && length > cut) {
           shortReads++;
@@ -195,12 +252,18 @@ async function exhaustDescriptors(t: TestContext, mode: string, point = '', base
         return result;
       };
       handle.write = async (buffer, offset, length, position) => {
+        if (!held.length) {
+          const result = await write(buffer, offset, length, position);
+          if (point && position + result.bytesWritten === next1.length) await startEditor();
+          return result;
+        }
         mutations++;
         if (point === 'retry' && !position) return write(buffer, offset, cut, position);
         if (point === 'write' || point === 'retry') await edit();
         return write(buffer, offset, length, position);
       };
       handle.truncate = async size => {
+        if (!held.length) return truncate(size);
         mutations++;
         if (point === 'truncate') await edit();
         return truncate(size);
@@ -229,7 +292,7 @@ async function exhaustDescriptors(t: TestContext, mode: string, point = '', base
       } else {
         await assert.rejects(direct ? save() : writer.run(save), error => {
           failure = error;
-          return error.code === (mode === 'short-read' ? 'EIO' : 'EMFILE');
+          return error.code === (mode === 'short-read' || mode === 'rollback' ? 'EIO' : 'EMFILE');
         });
         assert.ok(held.length);
         // If rollback stopped before the old hook, the mapping must still be live.
@@ -241,15 +304,23 @@ async function exhaustDescriptors(t: TestContext, mode: string, point = '', base
       syncBuiltinESMExports();
       for (const handle of held) await handle.close();
     }
+    if (mode === 'replaced') {
+      assert.deepEqual(await readdir(libraryDir), []);
+      await fs.rmdir(libraryDir);
+      await fs.rename(libraryDir + '.moved', libraryDir);
+    }
     assert.deepEqual(await readFile(second), original2);
-    if (direct) {
+    if (direct || mode === 'clean' || mode === 'rollback') {
+      if (mode === 'clean' || mode === 'direct') assert.equal(mutations, 0);
       if (mode === 'short-read') assert.ok(shortReads > 0);
       assert.doesNotMatch(failure.message, /rollback failed/i);
       assert.ok((await readFile(first)).equals(original1));
       assert.deepEqual((await readdir(libraryDir)).sort(), ['frame-2.png', 'frame.png']);
-      await failure.retrySave();
+      if (direct) await failure.retrySave();
+      else await writer.run(() => failure.retrySave());
       assert.deepEqual(await readFile(first), next1);
       assert.deepEqual(await readFile(second), next2);
+      assert.deepEqual((await readdir(libraryDir)).sort(), ['frame-2.png', 'frame.png']);
     } else if (failure) {
       const actual = await readFile(first);
       if (point) assert.equal(actual.toString('ascii', editOffset, editOffset + 4), 'EDIT');

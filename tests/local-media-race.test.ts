@@ -888,7 +888,7 @@ test('second-write failure under ulimit -n 64 with extra reserved descriptors re
 });
 
 for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-write-eio', 'partial-one-fd'] as const) {
-  const title = mode === 'partial-one-fd' ? 'partial write with one free descriptor keeps both backups'
+  const title = mode === 'partial-one-fd' ? 'partial write with one free descriptor restores both originals'
     : `both originals survive descriptor pressure (${mode}) and retry succeeds`;
   test(title, async t => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), `media emfile-${mode}-`)));
@@ -989,8 +989,7 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
         }),
         error => {
           assert.equal(error?.code, expectedCode);
-          if (mode === 'partial-one-fd') assert.match(error.message, /rollback failed.*backups/i);
-          else assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
+          assert.doesNotMatch(error?.message ?? '', /rollback failed/i);
           return true;
         },
       );
@@ -1000,25 +999,15 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
       // Capacity returns before reading back and retrying.
       maxOpenFds = Number.POSITIVE_INFINITY;
       assert.equal(openCount, 0);
-      if (mode === 'partial-one-fd') {
-        assert.deepEqual(await readFile(first), updated.outputs[0].buffer);
-        const partial = Buffer.from(original);
-        updated.outputs[1].buffer.copy(partial, 0, 0, updated.outputs[1].buffer.length - 8);
-        assert.deepEqual(await readFile(second), partial);
-        const stage = (await readdir(dir)).find(name => name.startsWith('.opentv-media-'));
-        assert.ok(stage);
-        assert.deepEqual(await readFile(join(dir, stage, '0.old')), original);
-        assert.deepEqual(await readFile(join(dir, stage, '1.old')), original);
-      } else {
-        assert.deepEqual(await readFile(first), original);
-        assert.deepEqual(await readFile(second), original);
-        assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
-      }
+      assert.deepEqual(await readFile(first), original);
+      assert.deepEqual(await readFile(second), original);
+      assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
+
       assert.ok(failure?.retrySave);
       await failure.retrySave();
       assert.deepEqual(await readFile(first), updated.outputs[0].buffer);
       assert.deepEqual(await readFile(second), updated.outputs[1].buffer);
-      if (mode !== 'partial-one-fd') assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
+      assert.deepEqual((await readdir(dir)).sort(), ['take-2.png', 'take.png']);
     `;
     const run = promisify(execFile);
     await run(process.execPath, [
@@ -1032,7 +1021,7 @@ for (const mode of ['second-write-eio', 'second-open-emfile', 'second-partial-wr
   });
 }
 
-test('EMFILE after publication preserves concurrent external edits and backups', async t => {
+for (const sequential of [false, true]) test(`EMFILE after publication preserves concurrent external edits and backups (${sequential ? 'sequential' : 'held'})`, async t => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media emfile-edit-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const childScript = `
@@ -1070,8 +1059,13 @@ test('EMFILE after publication preserves concurrent external edits and backups',
     let firstWritten = false;
     let failedOnce = false;
     let firstReopenedForRollback = false;
+    let forceSequential = ${sequential};
     const realOpen = fs.open;
     mock.method(fs, 'open', async function(target, flags, ...rest) {
+      if (forceSequential && target === first) {
+        forceSequential = false;
+        throw Object.assign(new Error('descriptor limit'), { code: 'ENFILE' });
+      }
       if (firstWritten && !failedOnce && target === second) {
         failedOnce = true;
         // Simulate another editor modifying the first file before rollback runs under 1-FD pressure.
@@ -1107,6 +1101,11 @@ test('EMFILE after publication preserves concurrent external edits and backups',
 
     const { write } = proto;
     mock.method(proto, 'write', async function(data, ...args) {
+      if (firstWritten && data.equals(updated.outputs[1].buffer)) {
+        await writeFile(first, userEdit);
+        maxOpenFds = openCount;
+        throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+      }
       const res = await write.call(this, data, ...args);
       if (Buffer.isBuffer(data) && data.equals(updated.outputs[0].buffer)) firstWritten = true;
       return res;
@@ -1121,13 +1120,15 @@ test('EMFILE after publication preserves concurrent external edits and backups',
       },
     );
     maxOpenFds = Number.POSITIVE_INFINITY;
-    assert.equal(firstReopenedForRollback, false);
+    if (${sequential}) assert.equal(firstReopenedForRollback, true);
+    else assert.equal(firstReopenedForRollback, false);
     assert.equal(openCount, 0);
     assert.deepEqual(await readFile(first), userEdit);
     assert.deepEqual(await readFile(second), original);
     const stage = (await readdir(dir)).find(name => name.startsWith('.opentv-media-'));
     assert.ok(stage);
     assert.deepEqual(await readFile(join(dir, stage, '0.old')), original);
+    assert.deepEqual(await readFile(join(dir, stage, '1.old')), original);
   `;
   const run = promisify(execFile);
   await run(process.execPath, [

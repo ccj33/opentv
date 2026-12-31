@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ProviderService } from '../server/providers/store.ts';
 import { LocalMediaSaveError, saveLocalMedia } from '../server/providers/local-media-save.ts';
+import { shorteningDir } from './local-media-fd-fixture.ts';
 import { VALID_MP4_BUFFER } from './fixtures/media.ts';
 
 const clips = [VALID_MP4_BUFFER, Buffer.concat([VALID_MP4_BUFFER, Buffer.from('0000000866726565', 'hex')])];
@@ -97,9 +98,9 @@ test('a Tela content download stays available until a single-file retry succeeds
   assert.deepEqual(calls, ['POST /v1/videos', 'GET /v1/videos/job/content', 'DELETE /v1/videos/job']);
 });
 
-test('rollback restores a backup too large for readFile in bounded chunks and allows a save-only retry', async t => {
-  const dir = await fs.realpath(await mkdtemp(join(tmpdir(), 'large original-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+for (const path of ['held', 'sequential']) test('rollback restores a backup too large for readFile in bounded chunks and allows a save-only retry (' + path + ')', async t => {
+  const dir = await shorteningDir(t, 'large original-');
+  if (!dir) return;
   const first = join(dir, 'take.mp4'), second = join(dir, 'take-2.mp4');
   const original = Buffer.alloc(2 * 1024 * 1024 + 17);
   for (let i = 0; i < original.length; i++) original[i] = i % 251;
@@ -107,12 +108,17 @@ test('rollback restores a backup too large for readFile in bounded chunks and al
   const before = await fs.stat(first);
   const read = fs.readFile, open = fs.open;
   let failed = false, reads = 0, writes = 0, maxRead = 0;
+  let forceSequential = path === 'sequential';
   // Reproduce the whole-file API limit without allocating a multi-GiB CI fixture.
   t.mock.method(fs, 'readFile', async (...args: Parameters<typeof read>) => {
     if (String(args[0]).endsWith('.old')) throw Object.assign(new Error('file too large'), { code: 'ERR_FS_FILE_TOO_LARGE' });
     return read(...args);
   });
   t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+    if (forceSequential && args[0] === first) {
+      forceSequential = false;
+      throw Object.assign(new Error('descriptor limit'), { code: 'ENFILE' });
+    }
     const handle = await open(...args);
     if (String(args[0]).endsWith('.old')) {
       const readChunk = handle.read.bind(handle);
@@ -121,9 +127,10 @@ test('rollback restores a backup too large for readFile in bounded chunks and al
         maxRead = Math.max(maxRead, length);
         return readChunk(data, offset, Math.min(length, 65531), position);
       });
-    } else if (failed && args[0] === first) {
+    } else if (args[0] === first) {
       const writeChunk = handle.write.bind(handle);
       t.mock.method(handle, 'write', async (data: Buffer, offset: number, length: number, position: number) => {
+        if (!failed) return writeChunk(data, offset, length, position);
         writes++;
         return writeChunk(data, offset, Math.min(length, 8191), position);
       });
@@ -209,8 +216,8 @@ test('a same-size edit during the first backup read stops rollback even with unc
 
 for (const failure of ['an edit to a restored chunk', 'a second backup read failure']) {
   test('keeps the original backup after ' + failure, async t => {
-    const dir = await fs.realpath(await mkdtemp(join(tmpdir(), 'late rollback-')));
-    t.after(() => rm(dir, { recursive: true, force: true }));
+    const dir = await shorteningDir(t, 'late rollback-');
+    if (!dir) return;
     const first = join(dir, 'take.mp4'), second = join(dir, 'take-2.mp4');
     const original = Buffer.alloc(1024 * 1024 + 17, 1);
     await writeFile(first, original);
@@ -583,8 +590,8 @@ test('a later publish failure restores existing videos and retries a locked new 
 });
 
 test('a short write does not roll back an edit to the unwritten tail', async t => {
-  const dir = await fs.realpath(await mkdtemp(join(tmpdir(), 'partial edit-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'partial edit-');
+  if (!dir) return;
   const first = join(dir, 'take.mp4');
   const original = Buffer.alloc(70_000, 1);
   await writeFile(first, original);
@@ -610,8 +617,8 @@ test('a short write does not roll back an edit to the unwritten tail', async t =
 });
 
 test('rollback preserves an append between truncation and the final metadata check', async t => {
-  const dir = await fs.realpath(await mkdtemp(join(tmpdir(), 'local append-')));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await shorteningDir(t, 'local append-');
+  if (!dir) return;
   const first = join(dir, 'take.mp4'), second = join(dir, 'take-2.mp4');
   const original = Buffer.from('original'.padEnd(clips[0].length + 16, '!'));
   await writeFile(first, original);
