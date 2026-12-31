@@ -782,7 +782,7 @@ describe('desktop update entry points', () => {
         actions.push('save');
         return true;
       },
-      setWindowOpenHandler() {}, setVisualZoomLevelLimits(...limits) { this.zoomLimits = limits; },
+      setWindowOpenHandler() {}, setVisualZoomLevelLimits: t.mock.fn(async () => {}),
       replaceMisspelling(word) { this.replacement = word; },
       send(channel, value) { ipcRenderer.emit(channel, {}, value); },
     });
@@ -866,7 +866,9 @@ describe('desktop update entry points', () => {
           Object.assign(this, { options, visible: options.show !== false });
           electron.app.emit('browser-window-created', {}, this);
           if (options.modal) {
-            this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {} });
+            this.webContents = Object.assign(new EventEmitter(), {
+              setWindowOpenHandler() {}, setVisualZoomLevelLimits: t.mock.fn(async () => {}),
+            });
             pages.push(this);
           } else {
             assert.equal(options.show, true);
@@ -1184,6 +1186,10 @@ describe('desktop update entry points', () => {
     }
     assert.deepEqual(f.navigations.slice(1), Array(2).fill('http://localhost/projects/one'));
     assert.match(decodeURIComponent(f.pages[0].url), /killed · /);
+    const contents = f.pages[0].webContents;
+    assert.equal(contents.setVisualZoomLevelLimits.mock.callCount(), 0);
+    contents.emit('did-finish-load');
+    assert.deepEqual([...contents.setVisualZoomLevelLimits.mock.calls[0].arguments], [1, 3]);
     const closed = once(f.window, 'closed');
     f.pages[0].close();
     await closed;

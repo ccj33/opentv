@@ -189,9 +189,26 @@ export function nativeWindowTests(desktopFixture) {
     }
   });
 
+  test('pinch zoom waits for the main frame and reapplies after reload', async t => {
+    const { event: { sender } } = await desktopFixture(t, 'darwin', false, 'silent');
+    const { mock } = sender.setVisualZoomLevelLimits;
+    assert.equal(mock.callCount(), 0);
+    sender.emit('did-finish-load');
+    sender.emit('did-finish-load');
+    assert.deepEqual(mock.calls.map(call => [...call.arguments]), [[1, 3], [1, 3]]);
+  });
+
+  test('closing before load leaves pinch zoom unset', async t => {
+    const { window, event: { sender } } = await desktopFixture(t, 'darwin', false, 'silent');
+    const closed = once(window, 'closed');
+    window.close();
+    await closed;
+    sender.emit('did-finish-load');
+    assert.equal(sender.setVisualZoomLevelLimits.mock.callCount(), 0);
+  });
+
   test('native page zoom has keyboard commands separate from canvas shortcuts', async t => {
-    const { menu, event: { sender } } = await desktopFixture(t, 'darwin', false, 'silent');
-    assert.ok(sender.zoomLimits[1] >= 2);
+    const { menu } = await desktopFixture(t, 'darwin', false, 'silent');
     for (const role of ['zoomIn', 'zoomOut', 'resetZoom']) {
       assert.match(menu.flatMap(item => item.submenu ?? []).find(item => item.role === role).accelerator, /Alt/);
     }
