@@ -220,8 +220,10 @@ async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, 
     check();
     await wrBytes(fd, b, p, undefined, async o => {
       const pos = p + o;
+      // A writer can change an already verified chunk while we read the rest.
+      const before = await fd.stat({ bigint: true });
       if (pos < en) await ckBytes(fd, buf.subarray(pos, en), pos);
-      await ckSz(fd, big, Math.max(sz, pos), ROLLBACK_CHANGED);
+      if (Number(before.size) !== Math.max(sz, pos) || !sameStat(before, await fd.stat({ bigint: true }))) throw new Error(ROLLBACK_CHANGED);
       check();
     });
     cur = await statOf(fd, big);

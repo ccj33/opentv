@@ -16,10 +16,12 @@ test('configured library retains backups if the preference changes during single
 
 test('single-descriptor rollback stops at a short write if the unwritten bytes change', options,
   t => exhaustDescriptors(t, 'edit'));
+test('single-descriptor rollback preserves edits to bytes already verified after a short write', options,
+  t => exhaustDescriptors(t, 'mid-read'));
 test('single-descriptor rollback stops at a short write if the preference changes', options,
   t => exhaustDescriptors(t, 'switch'));
 
-async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'edit' | 'switch') {
+async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'edit' | 'mid-read' | 'switch') {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-emfile-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const isolatedHome = join(dir, 'home');
@@ -81,11 +83,12 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     const held = [];
     let switched = false;
     let short = false;
+    let edited = false;
     const realOpen = fs.open;
     const hook = mock.method(fs, 'open', async (target, flags, ...args) => {
       if (target === second && flags === 'r+' && !held.length) {
         assert.deepEqual(await readFile(first), next1);
-        if (mode === 'edit') held.push(await realOpen(first, 'r+'));
+        if (mode === 'edit' || mode === 'mid-read') held.push(await realOpen(first, 'r+'));
         await assert.rejects(async () => {
           for (;;) held.push(await realOpen(first, 'r'));
         }, { code: 'EMFILE' });
@@ -97,6 +100,19 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
         switched = true;
       }
       if (mode !== 'stale' && held.length && target === first && flags === 'r+') {
+        if (mode === 'mid-read') {
+          const read = handle.read.bind(handle);
+          handle.read = async (buffer, offset, length, position) => {
+            if (short && !edited && position === 3 * cut) {
+              edited = true;
+              await held[0].write('EDIT', 70000);
+              // Make the timestamp change deterministic even within one filesystem tick.
+              await held[0].utimes(1, 1);
+              expected.write('EDIT', 70000);
+            }
+            return read(buffer, offset, length, position);
+          };
+        }
         const write = handle.write.bind(handle);
         handle.write = async (buffer, offset, length, position) => {
           if (short) return write(buffer, offset, length, position);
@@ -133,7 +149,7 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     assert.ok(mode === 'stale' ? switched : short);
     if (mode !== 'restore') {
       const actual = await readFile(first);
-      if (mode === 'edit') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
+      if (mode === 'edit' || mode === 'mid-read') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
       assert.equal(actual[cut], next1[cut]);
       assert.deepEqual(actual, expected);
       assert.match(failure.message, /rollback failed.*backups/i);
