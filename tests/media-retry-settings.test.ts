@@ -204,6 +204,55 @@ for (const [scenario, initial, edit] of [
   });
 }
 
+test('recovery restores and reuses dispatched settings across order formats', async t => {
+  const store = await recoveryStore(t);
+  const draft = { resolution: '4K', durationSec: 8 };
+  const omitted = { resolution: undefined, durationSec: undefined };
+  for (const [count, key, submitted, initial, edit] of [
+    [0, undefined, false, draft, 'none'],
+    [1, '', false, draft, 'none'],
+    [2, 'unreadable', false, draft, 'revert'],
+    [1, undefined, true, draft, 'none'],
+    [0, 'valid', false, draft, 'rename'],
+    [2, undefined, true, omitted, 'edit'],
+    [1, 'valid', true, omitted, 'rename'],
+  ] as const) {
+    await t.test(`${count || 'non-batch'}, ${key}, submitted=${submitted}, ${edit}`, async child => {
+      const total = count || 1;
+      const f = await setup(child, 'video', total);
+      const [id, , shot] = f.args;
+      await f.store.updateNode(...f.args, { data: initial });
+      const order = await interruptVideo(f, total, !submitted);
+      const project = await f.store.getProject(id);
+      for (const item of project.videoOrders!) {
+        if (!count) delete item.batch;
+        if (key !== 'valid') item.inputKey = key;
+      }
+      await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
+      const { editor, canvasSaves, reopen } = await openEditor(child, f, store);
+      const changed = { resolution: '1080p', durationSec: 10 };
+      if (edit !== 'none') {
+        editor.updateNode(shot, { ...changed, ...(edit === 'rename' && { label: 'Temporary' }) }, true, true);
+        assert.ok(await canvasSaves.flushAll());
+      }
+      if (edit === 'revert') {
+        editor.updateNode(shot, draft, true, true);
+        assert.ok(await canvasSaves.flushAll());
+      }
+      await f.reopen().recoverVideoOrder(id, order.id);
+      const edited = edit === 'edit' || edit === 'rename';
+      assert.partialDeepStrictEqual((await reopen()).nodes[0].data, { ...(edited ? changed : dispatched), stale: edited });
+      if (edited) {
+        editor.updateNode(shot, { ...dispatched, label: 'Shot' }, true, true);
+        assert.ok(await canvasSaves.flushAll());
+        assert.equal((await reopen()).nodes[0].data.stale, false);
+      }
+      await editor.runStaleNodes();
+      assert.deepEqual([f.keys().length, (await reopen()).nodes[0].data.takeHistory?.length], [total, total]);
+    });
+  }
+});
+
 test('legacy recovery with unverifiable settings', async t => {
   const store = await recoveryStore(t);
   const draft = { resolution: '4K', durationSec: 8 };

@@ -13,6 +13,7 @@ export * from './video-batch.ts';
 export * from './video-output.ts';
 export * from './video-reservation.ts';
 export * from './media-retry.ts';
+export { matchesRevertedTake } from './reverted-settings.ts';
 
 export function checkWorkflow(project: ProjectMetadata, canvas: CanvasDocument, ids: Set<string>) {
   for (const node of canvas.nodes) if (ids.has(node.id)) requireClearMedia(project, canvas.id, node);

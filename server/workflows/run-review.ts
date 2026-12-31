@@ -200,14 +200,9 @@ function isRevertibleStaleReason(reason: string | undefined) {
     (reason.startsWith(zhUpstreamPrefix) && reason.endsWith(zhUpstreamSuffix));
 }
 
-function hasTemplateSource(canvas: CanvasDocument, nodeId: string) {
-  const sources = new Set(canvas.edges.filter(edge => edge.target === nodeId).map(edge => edge.source));
-  return canvas.nodes.some(node => sources.has(node.id) && node.data.outputAssets?.some(isTemplateMedia));
-}
-
-function reusableTake({ takeHistory: takes, activeTakeIndex }: CanvasNode['data']) {
+function reusableTake({ takeHistory: takes, activeTakeIndex }: CanvasNode['data'], reverting = false) {
   const take = takes?.[activeTakeIndex ?? takes.length - 1];
-  return take?.inputFingerprint && !take.draftFingerprintOnly ? take : undefined;
+  return (take?.inputFingerprint || (reverting && take?.recoveryFingerprint)) && !take.draftFingerprintOnly ? take : undefined;
 }
 
 export async function clearRevertedStale(
@@ -222,8 +217,8 @@ export async function clearRevertedStale(
     const { data } = node;
     if (!data.stale || data.status !== 'completed' || !['image', 'video'].includes(node.type)) continue;
     if (!isRevertibleStaleReason(data.staleReason)) continue;
-    if (data.referenceLinks?.length || hasTemplateSource(canvas, node.id)) continue;
-    const take = reusableTake(data);
+    if (data.referenceLinks?.length) continue;
+    const take = reusableTake(data, true);
     const assets = data.outputAssets;
     if (!take || !assets?.length) continue;
     if ((data.model && take.modelId !== data.model) ||
@@ -275,10 +270,8 @@ export async function clearRevertedStale(
       if (hasStaleAncestor(nodeId)) continue;
       const node = nodes[index];
       try {
-        const model = reviewModel(node, models);
-        const input = fingerprint(await captureRunInputs(store, project, { ...canvas, nodes }, node, canAccessProject, undefined, model));
-        const expected = await takeFingerprints(store, projectId, input, assets, canAccessProject);
-        if (take.inputFingerprint !== expected.inputFingerprint) {
+        const { matchesRevertedTake } = await import('./media-batches.ts');
+        if (!await matchesRevertedTake(store, project, { ...canvas, nodes }, node, take, assets, canAccessProject, reviewModel(node, models))) {
           candidates.delete(nodeId);
           continue;
         }

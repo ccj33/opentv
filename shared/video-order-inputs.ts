@@ -9,6 +9,13 @@ declare module './types.ts' {
     videoOrderCheck?: { orderId: string; jobId: string };
   }
 
+  interface NodeTake {
+    /** A legacy batch fingerprint verifies retry identity only. */
+    draftFingerprintOnly?: true;
+    /** Non-batch recovery baseline for reverting settings, never for generation reuse. */
+    recoveryFingerprint?: string;
+  }
+
   interface VideoOrder {
     /** Request settings at submission. See `videoOrderInputKey`. */
     inputKey?: string;
@@ -119,7 +126,7 @@ export function requestedVideoSettings(order: VideoOrder) {
       return { durationSec: key[2], resolution: key[3] };
     }
   } catch {
-    // fail-open: Leave explicit settings alone if the original request cannot be read.
+    // fail-open: An unreadable key supplies no evidence of the requested settings.
     return undefined;
   }
 }
