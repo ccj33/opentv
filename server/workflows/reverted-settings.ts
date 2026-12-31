@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { findDownstreamNodeIds, getStaleNodeIds } from '../../shared/canvas-graph.ts';
 import { withReferenceDependencies } from '../../shared/canvas-inputs.ts';
 import { isTemplateMedia } from '../../shared/media-refs.ts';
@@ -16,8 +17,9 @@ export async function clearRevertedSettings(store: ProjectStore, existing: Canva
   const reverted = canvas.nodes.filter(node => {
     const previous = prior.get(node.id);
     const take = previous?.takeHistory?.at(previous.activeTakeIndex ?? -1);
-    return previous?.stale && node.data.stale && take?.inputFingerprint &&
-      changedSettings(previous, take) && !changedSettings(node.data, take);
+    if (!previous || !node.data.stale || !take?.inputFingerprint || changedSettings(node.data, take)) return false;
+    // Video edits can revert within one autosave, or the last input reverted may be the prompt.
+    return node.type === 'video' ? !isDeepStrictEqual(previous, node.data) : previous.stale && changedSettings(previous, take);
   }).map(node => node.id);
   if (!reverted.length) return;
   const project = await store.getProject(canvas.projectId);
@@ -28,7 +30,7 @@ export async function clearRevertedSettings(store: ProjectStore, existing: Canva
     if (!candidates.has(node.id)) continue;
     const data = node.data;
     const previous = prior.get(node.id);
-    if (!data.stale || !previous?.stale || data.status !== 'completed' ||
+    if (!data.stale || !previous || (!previous.stale && !reverted.includes(node.id)) || data.status !== 'completed' ||
         (node.type !== 'image' && node.type !== 'video') || data.referenceLinks?.length) continue;
     const take = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
     if (!take?.inputFingerprint || !data.outputAssets?.length ||

@@ -1,3 +1,4 @@
+import { fingerprint } from './run-review.ts';
 import { digest } from './media-guard.ts';
 import { randomUUID } from 'node:crypto';
 import { VIDEO_REPLAY_WINDOW_MS } from '../../shared/video-order-inputs.ts';
@@ -8,7 +9,9 @@ type Batch = NonNullable<VideoOrder['batch']>;
 type Draft = Pick<VideoOrder, 'canvasId' | 'nodeId' | 'inputKey' | 'imageInputs' | 'id' | 'jobId' | 'completionDigest'>;
 const sameScope = (a: Scope, b: Scope) => a.accountHash === b.accountHash && a.workspaceId === b.workspaceId;
 
-export function videoBatchRun(last: VideoOrder | undefined, total: number, inputFingerprint: string, replaces?: string, resume?: VideoOrder) {
+export function videoBatchRun(last: VideoOrder | undefined, total: number, inputs: Parameters<typeof fingerprint>[0] | undefined,
+  replaces?: string, resume?: VideoOrder) {
+  const inputFingerprint = inputs ? fingerprint(inputs) : randomUUID();
   if (last?.supersededBy) last = undefined;
   const prior = resume ?? last;
   if (prior?.batch && prior.status === 'failed' && prior.actualCostUsd) throw new Error('Check the charge on the node.');
@@ -37,6 +40,9 @@ export function videoBatchRun(last: VideoOrder | undefined, total: number, input
           firstSubmittedAt: Date.now(), requestFingerprint: digest(body), requestBody: body,
         };
         const orderTake = take(modelId);
+        // Retries compare the draft, while completed takes match the gateway's actual settings.
+        const submitted = inputs && fingerprint(inputs, orderTake);
+        if (submitted && submitted !== inputFingerprint) batch.submittedFingerprint = submitted;
         const orderId = pending ? draft.id + '-r' + attempt : draft.id;
         pending = { ...draft, ...scope, id: orderId, take: { ...orderTake, id: 'take-' + orderId }, batch, status: 'pending', taskId: '' };
         await save(pending);

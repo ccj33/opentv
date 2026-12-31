@@ -2518,7 +2518,7 @@ export class WorkflowExecutor {
         const fill = verified?.fill;
         const batch = media?.videoBatchRun(
             choice ? undefined : media.previousVideoAttempt(project, canvas.id, currentNode), batchCount,
-            reviewInputs ? reviewFingerprint(reviewInputs) : randomUUID(), supersededOrder?.id, fill?.video);
+            reviewInputs, supersededOrder?.id, fill?.video);
         const savedRefs: AssetRef[] = fill?.prior.slice() ?? [];
         let totalVideoCost = 0;
         let hasVideoProviderCost = false;

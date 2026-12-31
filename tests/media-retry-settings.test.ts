@@ -70,13 +70,73 @@ for (const revertImage of [false, true]) {
   });
 }
 
-test('reverting a pending duration edit reuses the recovered video after reopening', async t => {
-  const f = await setup(t, 'video', 1);
-  const [id, , shot] = f.args;
+async function interruptVideo(f: Awaited<ReturnType<typeof setup>>) {
   f.state.pollFailure = { status: 401, body: {} };
   assert.ok(!(await f.submit()).ok);
   f.state.pollFailure = undefined;
-  const order = (await f.store.getProject(id)).videoOrders![0];
+  return (await f.store.getProject(f.args[0])).videoOrders![0];
+}
+
+for (const [setting, initial, edit, revert] of [
+  ['resolution', { resolution: undefined }, { durationSec: 10 }, { durationSec: 5 }],
+  ['duration', { durationSec: undefined, resolution: '720p' }, { resolution: '1080p' }, { resolution: '720p' }],
+  ['both gateway defaults', { durationSec: 8, resolution: '4K' }, undefined, undefined],
+] as const) {
+  test('recovery reuses the submitted video after inheriting ' + setting, async t => {
+    const f = await setup(t, 'video', 1);
+    const [id, , shot] = f.args;
+    await f.store.updateNode(...f.args, { data: initial });
+    const order = await interruptVideo(f);
+    const submitted = { durationSec: 5, resolution: '720p' };
+    assert.partialDeepStrictEqual(order.take, submitted);
+    const { editor, canvasSaves, reopen } = await openEditor(t, f);
+    if (edit) {
+      editor.updateNode(shot, edit, true, true);
+      assert.ok(await canvasSaves.flushAll());
+    }
+    await f.reopen().recoverVideoOrder(id, order.id);
+    const recovered = (await reopen()).nodes[0].data;
+    if (revert) {
+      assert.partialDeepStrictEqual(recovered, { ...submitted, ...edit, stale: true });
+      editor.updateNode(shot, revert, true, true);
+      assert.ok(await canvasSaves.flushAll());
+    }
+    await reopen();
+    await editor.runStaleNodes();
+    const completed = (await reopen()).nodes[0].data;
+    assert.deepEqual([f.keys().length, completed.takeHistory?.length], [1, 1]);
+    assert.partialDeepStrictEqual(completed, { ...submitted, stale: false });
+    assert.deepEqual(completed.takeHistory, recovered.takeHistory);
+  });
+}
+
+for (const quick of [true, false]) {
+  test('recovered video survives reverting ' + (quick ? 'before autosave' : 'the prompt last'), async t => {
+    const f = await setup(t, 'video', 1);
+    const [id, , shot] = f.args;
+    const order = await interruptVideo(f);
+    await f.reopen().recoverVideoOrder(id, order.id);
+    const { editor, canvasSaves, reopen } = await openEditor(t, f);
+    editor.updateNode(shot, { durationSec: 10, ...(!quick && { prompt: 'edited' }) }, true, true);
+    if (!quick) assert.ok(await canvasSaves.flushAll());
+    editor.updateNode(shot, { durationSec: 5 }, true, true);
+    if (!quick) {
+      assert.ok(await canvasSaves.flushAll());
+      assert.equal((await reopen()).nodes[0].data.stale, true);
+      editor.updateNode(shot, { prompt: 'original' }, true, true);
+    }
+    assert.ok(await canvasSaves.flushAll());
+    await reopen();
+    await editor.runStaleNodes();
+    assert.equal(f.keys().length, 1);
+    assert.deepEqual((await reopen()).nodes[0].data.takeHistory?.map(take => take.id), [order.take.id]);
+  });
+}
+
+test('reverting a pending duration edit reuses the recovered video after reopening', async t => {
+  const f = await setup(t, 'video', 1);
+  const [id, , shot] = f.args;
+  const order = await interruptVideo(f);
   const { editor, canvasSaves, reopen } = await openEditor(t, f);
   editor.updateNode(shot, { durationSec: 10 }, true, true);
   assert.ok(await canvasSaves.flushAll());
@@ -165,10 +225,7 @@ for (const [kind, field, before, after] of [
 test('video recovery keeps explicit settings and inherits omitted settings', async t => {
   const f = await setup(t, 'video', 1);
   const [id, cid] = f.args;
-  f.state.pollFailure = { status: 401, body: {} };
-  assert.ok(!(await f.submit()).ok);
-  f.state.pollFailure = undefined;
-  const order = (await f.store.getProject(id)).videoOrders![0];
+  const order = await interruptVideo(f);
   const { nodes } = await f.store.getCanvas(id, cid);
   nodes[0].data.durationSec = 10;
   delete nodes[0].data.resolution;

@@ -23,6 +23,7 @@ declare module './types.ts' {
       attempt: number;
       key: string;
       inputFingerprint: string;
+      submittedFingerprint?: string;
       requestFingerprint: string;
       firstSubmittedAt: number;
       requestBody?: string;
@@ -107,6 +108,20 @@ export function videoOrderInputKey(project: ProjectInputs, canvas: CanvasDocumen
     modelKey(model) ?? '', mode?.trim().toLowerCase() ?? '', durationSec ?? 5, resolution?.trim().toLowerCase() ?? '',
     aspectRatio ?? project.aspectRatio ?? '9:16', media, generateAudio ?? false, ...(links.length ? [links] : []),
   ]);
+}
+
+// Compare each field independently so a later edit does not undo a gateway adjustment to the other.
+export function requestedVideoSettings(order: VideoOrder) {
+  if (!order.inputKey || order.compatible?.protocol.endsWith('-upscale')) return;
+  try {
+    const key = JSON.parse(order.inputKey);
+    if (Array.isArray(key) && typeof key[2] === 'number' && typeof key[3] === 'string') {
+      return { durationSec: key[2], resolution: key[3] };
+    }
+  } catch {
+    // fail-open: Leave explicit settings alone if the original request cannot be read.
+    return undefined;
+  }
 }
 
 /**

@@ -1,7 +1,7 @@
 import videoErrorCopy from '../../shared/video-error-copy.json' with { type: 'json' };
 import { inputImageCode } from '../../shared/content-policy.ts';
 import { NodeValidationError } from '../../shared/node-validation.ts';
-import { expiredVideoSubmission } from '../../shared/video-order-inputs.ts';
+import { expiredVideoSubmission, requestedVideoSettings } from '../../shared/video-order-inputs.ts';
 import { MediaNodeBusyError, VideoPendingError } from '../providers/errors.ts';
 import type { ProviderGatewayLike } from './executor.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, CanvasNodeData, NodeTake, VideoOrder, WorkflowJob } from '../../shared/types.ts';
@@ -95,10 +95,11 @@ export async function prepareRestoredVideo(store: ProjectStore, projectId: strin
   const batch = order.batch;
   const fingerprints = !historyOnly && !result.inputFingerprint && !order.take.inputFingerprint &&
     batch?.inputFingerprint && batch.index + 1 === batch.total && outputs?.length === batch.total
-    ? await takeFingerprints(store, projectId, batch.inputFingerprint, outputs, access)
+    ? await takeFingerprints(store, projectId, batch.submittedFingerprint ?? batch.inputFingerprint, outputs, access)
       // fail-open: an unreadable file disables reuse without preventing recovery.
       .catch(() => undefined)
     : undefined;
+  const requested = requestedVideoSettings(order);
   return ({ data }: CanvasNode): Partial<CanvasNodeData> => {
     const history = data.takeHistory ?? [];
     const index = history.findIndex(take => take.id === order.take.id);
@@ -117,10 +118,14 @@ export async function prepareRestoredVideo(store: ProjectStore, projectId: strin
       ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
     };
     const { durationSec, resolution } = order.take;
-    const stale = changedSettings(data, order.take);
+    const settings: Pick<CanvasNodeData, 'durationSec' | 'resolution'> = {};
+    if (durationSec !== undefined && !order.compatible?.protocol.endsWith('-upscale') &&
+        (data.durationSec === undefined || data.durationSec === requested?.durationSec)) settings.durationSec = durationSec;
+    if (resolution !== undefined && (data.resolution === undefined ||
+        data.resolution.trim().toLowerCase() === requested?.resolution)) settings.resolution = resolution;
+    const stale = changedSettings({ ...data, ...settings }, order.take);
     return {
-      ...(data.durationSec === undefined && !order.compatible?.protocol.endsWith('-upscale') && durationSec !== undefined ? { durationSec } : {}),
-      ...(data.resolution === undefined && resolution !== undefined ? { resolution } : {}),
+      ...settings,
       outputAssets,
       takeHistory, activeTakeIndex: index < 0 ? history.length : index, lastCostUsd: order.take.costUsd,
       videoOrderCheck: undefined, errorMessage: undefined, stale,
