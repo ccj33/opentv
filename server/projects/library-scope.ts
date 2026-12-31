@@ -12,3 +12,7 @@ export function inLibrary<T>(writer: LibraryWriter, work: () => T): T {
 export function assertActiveLibrary() {
   activeWriter.getStore()?.assertCurrent();
 }
+
+export function libraryRollbackGuard() {
+  return activeWriter.getStore()?.rollbackGuard() ?? assertActiveLibrary;
+}

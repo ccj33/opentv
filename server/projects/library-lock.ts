@@ -187,6 +187,28 @@ export class LibraryWriter {
     return this.lockKey ??= key(root);
   }
 
+  // A guarded open checks the full preference before consuming the last FD.
+  // While that handle is pinned, reject changes to the preference or root
+  // without needing another descriptor to read the same configuration.
+  rollbackGuard() {
+    const { source, configPath, dir } = this.preference;
+    if (source !== 'config') return () => { this.assertCurrent(); };
+    const stamp = () => {
+      const s = lstatSync(configPath, { bigint: true });
+      return [s.dev, s.ino, s.birthtimeNs, s.size, s.mtimeNs, s.ctimeNs].join(':');
+    };
+    const before = stamp();
+    const canonicalRoot = identifyLibrary(dir).path;
+    return () => {
+      if (stamp() !== before) throw new LibraryError('library_stale');
+      const root = identifyLibrary(dir);
+      if (!this.identity || root.path !== canonicalRoot || !sameIdentity(this.identity, root) ||
+          (this.location !== this.preference && !sameIdentity(root, identifyLibrary(this.location.dir)))) {
+        throw new LibraryError('library_replaced');
+      }
+    };
+  }
+
   enter() {
     // An explicit writer may have been constructed before the switch.
     if (this.preference.source === 'explicit' || this.preference.source === 'env') preferenceFor(this.preference);

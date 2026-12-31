@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, stat as statDirectory, unlink, writeFile } from '../projects/project-files.ts';
-import { assertActiveLibrary } from '../projects/library-scope.ts';
+import { assertActiveLibrary, libraryRollbackGuard } from '../projects/library-scope.ts';
 import { renameWithRetry } from '../rename-with-retry.ts';
 import { extractCrossProcessLockKeys, MEDIA_LOCK_TIMEOUT_MS, withCrossProcessMediaLocks, withMediaRollbackPriority } from './local-media-locks.ts';
 import type { MediaGenerationResult } from './store.ts';
@@ -34,7 +34,7 @@ type Undo = () => Promise<void>;
 type OpenFn = (f: string, flags: string) => Promise<FileHandle>;
 type ChkLib = () => Promise<boolean> | void;
 type WithBak = (fn: (bak: FileHandle, reopened: boolean) => Promise<void>) => Promise<void>;
-type OnFd = (s: FileStats, fn: (fd: FileHandle) => Promise<void>) => Promise<void>;
+type OnFd = (s: FileStats, fn: (fd: FileHandle, check: () => void) => Promise<void>) => Promise<void>;
 type ReadFn = (s: number, e: number, visit: (b: Buffer, p: number) => Promise<void>) => Promise<void>;
 
 const EDITED = 'The file was edited during the save.';
@@ -213,20 +213,20 @@ async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, 
   await onFd(exp, fd => ckBytes(fd, buf.subarray(0, w)));
   if (!tr && !mis) await rd(w, ps, (b, p) => onFd(exp, fd => ckBytes(fd, b, p)));
   let cur = exp;
-  await rd(0, restore, (b, p) => onFd(cur, async fd => {
+  await rd(0, restore, (b, p) => onFd(cur, async (fd, check) => {
     const en = Math.min(p + b.length, w);
     if (p < en) await ckBytes(fd, buf.subarray(p, en), p);
     await g(cur);
-    assertActiveLibrary();
+    check();
     await wrBytes(fd, b, p, undefined, o => ckSz(fd, big, Math.max(sz, p + o), ROLLBACK_CHANGED));
     cur = await statOf(fd, big);
     if (Number(cur.size) !== Math.max(sz, p + b.length)) throw new Error(ROLLBACK_CHANGED);
   }));
   let done = cur;
-  await onFd(cur, async fd => {
+  await onFd(cur, async (fd, check) => {
     if (ps < w) await ckBytes(fd, buf.subarray(ps, w), ps);
     await g(cur);
-    assertActiveLibrary();
+    check();
     if (doTr) await fd.truncate(ps);
     done = await statOf(fd, big);
     if (Number(done.size) !== (app ? sz : ps)) throw new Error('The restored file changed size.');
@@ -240,7 +240,11 @@ async function rb1fd(f: Dest, ps: number, big: boolean, bak: string, w: number, 
   try { await ckSz(c, false, ps, BACKUP_SIZE); } finally { await c.close(); }
   await runRb(f, ps, big, w, tr, exp, sz, mis, app, async (st, en, visit) => {
     for (let p = st; p < en; p += C1) await visit(await rdSlice(bak, ps, p, Math.min(p + C1, en)), p);
-  }, (s, fn) => withExisting(f.target, s, fn, openRetry));
+  }, async (s, fn) => {
+    const check = libraryRollbackGuard();
+    await withExisting(f.target, s, fd => fn(fd, check), openRetry, check);
+    assertActiveLibrary();
+  });
 }
 
 async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo[], chkLib: ChkLib = assertActiveLibrary, wBak?: WithBak) {
@@ -267,7 +271,7 @@ async function updateExisting(f: Dest, prev: FileStats, bakP: string, undo: Undo
       const b = src;
       await withExisting(f.target, exp, async fd => {
         ent = true;
-        await runRb(f, ps, big, w, tr, exp, sz, mis, app, (s, e, v) => rdBak(b, s, e, v), (_s, fn) => fn(fd));
+        await runRb(f, ps, big, w, tr, exp, sz, mis, app, (s, e, v) => rdBak(b, s, e, v), (_s, fn) => fn(fd, assertActiveLibrary));
       });
     } catch (e) {
       if (!ent && (isFdErr(e) || eCode(e) === 'library_stale')) {
