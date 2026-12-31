@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import timers from 'node:timers/promises';
 import { takeFingerprints } from '../server/workflows/run-review.ts';
 import { setup } from './fixtures/media-retry.ts';
 import { loadCanvasStore } from './helpers/canvas-store.ts';
 
-async function openEditor(t: TestContext, f: Awaited<ReturnType<typeof setup>>) {
+async function openEditor(t: TestContext, f: Awaited<ReturnType<typeof setup>>,
+  store?: Awaited<ReturnType<typeof loadCanvasStore>>) {
   const [id, cid] = f.args;
-  const { useAppStore, canvasSaves } = await loadCanvasStore(t);
+  const { useAppStore, canvasSaves } = store ?? await loadCanvasStore(t);
   const send = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', (input: string, init?: RequestInit) =>
     typeof input === 'string' && input.startsWith('/api/') ? f.app.request(input, init) : send(input, init));
@@ -72,7 +75,7 @@ for (const revertImage of [false, true]) {
   });
 }
 
-async function interruptVideo(f: Awaited<ReturnType<typeof setup>>, count = 1, legacy = false) {
+async function interruptVideo(f: Awaited<ReturnType<typeof setup>>, count = 1, legacy?: boolean) {
   f.state.onVideoAccepted = () => {
     if (f.keys().length === count) f.state.pollFailure = { status: 401, body: {} };
   };
@@ -81,9 +84,13 @@ async function interruptVideo(f: Awaited<ReturnType<typeof setup>>, count = 1, l
   const project = await f.store.getProject(f.args[0]);
   const order = project.videoOrders!.at(-1)!;
   assert.equal(order.batch?.index, count - 1);
-  if (legacy) {
-    assert.ok(order.batch?.submittedFingerprint);
-    for (const item of project.videoOrders!) delete item.batch!.submittedFingerprint;
+  // Equal draft and submission fingerprints are normally stored just once.
+  if (legacy !== undefined) {
+    for (const item of project.videoOrders!) {
+      const batch = item.batch!;
+      if (legacy) delete batch.submittedFingerprint;
+      else batch.submittedFingerprint ??= batch.inputFingerprint;
+    }
     await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
   }
   return order;
@@ -122,47 +129,97 @@ for (const [setting, initial, edit, revert] of [
   });
 }
 
-for (const count of [1, 2]) {
-  for (const [scenario, initial, legacy] of [
-    ['resolution edited first', { durationSec: undefined, resolution: undefined }, false],
-    ['legacy omitted resolution', { resolution: undefined }, true],
-    ['legacy omitted duration', { durationSec: undefined, resolution: '720p' }, true],
-    ['legacy gateway defaults', { durationSec: 8, resolution: '4K' }, true],
-  ] as const) {
-    test(`reverting recovered video settings reuses ${count} output(s) with ${scenario}`, async t => {
-      const f = await setup(t, 'video', count);
+const dispatched = { resolution: '720p', durationSec: 5 };
+for (const [scenario, initial, edit] of [
+  ['omitted resolution', { resolution: undefined, durationSec: 5 }, { durationSec: 10 }],
+  ['omitted duration', { resolution: '720p', durationSec: undefined }, { resolution: '1080p' }],
+  ['both omitted', { resolution: undefined, durationSec: undefined }, { resolution: '1080p' }],
+  ['explicit', dispatched, { durationSec: 10 }],
+  ['substituted', { resolution: '4K', durationSec: 8 }, { resolution: '1080p', durationSec: 10 }],
+] as const) {
+  test(`recover video with ${scenario} settings`, async t => {
+    // Share the renderer across cases, but give each order its own mock gateway and project.
+    const store = await loadCanvasStore(t);
+    const delay = timers.setTimeout;
+    const mock = t.mock.method(timers, 'setTimeout', (ms: number, value: unknown, options: object) =>
+      delay(ms === 2500 ? 0 : ms, value, options));
+    syncBuiltinESMExports();
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+
+    const targets = [
+      ['dispatch', dispatched, false],
+      ['draft', initial, scenario !== 'explicit'],
+      ['neither', { resolution: '1080p', durationSec: 4 }, true],
+    ] as const;
+    async function check(child: TestContext, count: number, legacy: boolean, before: boolean,
+      [, settings, generate]: typeof targets[number]) {
+      const f = await setup(child, 'video', count);
       const [id, , shot] = f.args;
       await f.store.updateNode(...f.args, { data: initial });
       const order = await interruptVideo(f, count, legacy);
-      const { editor, canvasSaves, reopen } = await openEditor(t, f);
-      const edit = async () => {
-        editor.updateNode(shot, { resolution: '1080p' }, true, true);
+      assert.partialDeepStrictEqual(order.take, dispatched);
+      const { editor, canvasSaves, reopen } = await openEditor(child, f, store);
+      const update = async (patch: { resolution?: string; durationSec?: number }) => {
+        editor.updateNode(shot, patch, true, true);
         assert.ok(await canvasSaves.flushAll());
       };
-      if (!legacy) {
-        await edit();
-        if (count === 2) {
-          editor.updateNode(shot, { durationSec: 10 }, true, true);
-          assert.ok(await canvasSaves.flushAll());
-        }
-      }
+      const second = scenario === 'both omitted' && count === 2 ? { durationSec: 10 } : undefined;
+      const change = async () => {
+        await update(edit);
+        if (second) await update(second);
+      };
+      if (before) await change();
       await f.reopen().recoverVideoOrder(id, order.id);
       const recovered = (await reopen()).nodes[0].data;
-      assert.partialDeepStrictEqual(recovered, {
-        durationSec: !legacy && count === 2 ? 10 : 5, resolution: legacy ? '720p' : '1080p', stale: !legacy,
-      });
+      assert.partialDeepStrictEqual(recovered, { ...dispatched, ...(before && { ...edit, ...second }), stale: before });
       assert.equal(recovered.outputAssets?.length, count);
-      if (legacy) await edit();
-      editor.updateNode(shot, { resolution: '720p', durationSec: 5 }, true, true);
-      assert.ok(await canvasSaves.flushAll());
-      await reopen();
+      if (!before) await change();
+      await update(settings);
+      const saved = (await reopen()).nodes[0].data;
+      assert.equal(f.keys().length, count);
+      assert.equal(saved.stale, generate);
       await editor.runStaleNodes();
       const completed = (await reopen()).nodes[0].data;
-      assert.deepEqual([f.keys().length, completed.takeHistory?.length], [count, count]);
+      const expected = generate ? count * 2 : count;
+      assert.deepEqual([f.keys().length, completed.takeHistory?.length], [expected, expected]);
       assert.equal(completed.stale, false);
-      assert.deepEqual(completed.takeHistory, recovered.takeHistory);
-    });
-  }
+      assert.deepEqual(completed.takeHistory?.slice(0, count), recovered.takeHistory);
+    }
+
+    for (const count of [1, 2, 4]) {
+      for (const legacy of [true, false]) {
+        for (const when of ['before', 'after']) {
+          const name = `${count} outputs, ${legacy ? 'legacy' : 'current'} edit ${when} recovery`;
+          for (const target of targets) {
+            await t.test(`${name} to ${target[0]}`, child => check(child, count, legacy, when === 'before', target));
+          }
+        }
+      }
+    }
+  });
+}
+
+for (const inputKey of [undefined, 'unreadable']) {
+  test(`legacy recovery retains the draft fingerprint with ${inputKey ?? 'missing'} input key`, async t => {
+    const f = await setup(t, 'video', 1);
+    const [id, , shot] = f.args;
+    const draft = { resolution: '4K', durationSec: 8 };
+    await f.store.updateNode(...f.args, { data: draft });
+    const order = await interruptVideo(f, 1, true);
+    const project = await f.store.getProject(id);
+    project.videoOrders![0].inputKey = inputKey;
+    await writeFile(path.join(project.rootDir, 'project.json'), JSON.stringify(project));
+    const { editor, canvasSaves, reopen } = await openEditor(t, f);
+    editor.updateNode(shot, { resolution: '1080p', durationSec: 10 }, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    await f.reopen().recoverVideoOrder(id, order.id);
+    await reopen();
+    editor.updateNode(shot, draft, true, true);
+    assert.ok(await canvasSaves.flushAll());
+    await reopen();
+    await editor.runStaleNodes();
+    assert.deepEqual([f.keys().length, (await reopen()).nodes[0].data.takeHistory?.length], [1, 1]);
+  });
 }
 
 test('legacy video recovery does not bind an edited prompt to the submitted take', async t => {

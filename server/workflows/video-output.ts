@@ -89,19 +89,31 @@ export async function saveVideoOutputs(
 async function recoveredInput(store: ProjectStore, projectId: string, order: VideoOrder,
   batch: NonNullable<VideoOrder['batch']>, access?: ProjectAccess) {
   const stored = batch.submittedFingerprint ?? batch.inputFingerprint;
-  if (batch.submittedFingerprint && requestedVideoSettings(order)?.resolution !== '') return stored;
+  const requested = requestedVideoSettings(order);
+  if (batch.submittedFingerprint && requested?.resolution !== '') return stored;
   try {
     const project = await store.getProject(projectId);
     const canvas = await store.readCanvas(project, order.canvasId);
     const node = canvas.nodes.find(item => item.id === order.nodeId);
     if (!node || (batch.submittedFingerprint && node.data.resolution === undefined)) return stored;
     const snapshot = await captureRunInputs(store, project, canvas, node, access);
-    // Older receipts only identify the draft. Verify it before applying the dispatched settings.
-    if (!batch.submittedFingerprint && fingerprint(snapshot) === batch.inputFingerprint) return fingerprint(snapshot, order.take);
-    // When both settings were omitted, a resolution edit can put it before duration.
-    // Verify the omission, then overlay the take in the canvas's existing key order.
-    const omitted = { ...snapshot.inputs, durationSec: undefined, resolution: undefined };
-    if (fingerprint({ ...snapshot, inputs: omitted }) === batch.inputFingerprint) return fingerprint(snapshot, order.take);
+    // Verify the draft before overlaying the take in the canvas's current key order.
+    // A resolution edit can precede duration when both were originally omitted.
+    const matches = (inputs: typeof snapshot.inputs) => fingerprint({ ...snapshot, inputs }) === batch.inputFingerprint;
+    if (matches({ ...snapshot.inputs, durationSec: undefined, resolution: undefined })) return fingerprint(snapshot, order.take);
+    if (batch.submittedFingerprint) return stored;
+    if (matches(snapshot.inputs)) return fingerprint(snapshot, order.take);
+    // Legacy keys default omitted duration to five and lowercase resolution (including 4K).
+    // Only the original fingerprint can distinguish these representations from edits.
+    if (requested && order.take.durationSec !== undefined && order.take.resolution !== undefined) {
+      const durations = requested.durationSec === 5 ? [5, undefined] : [requested.durationSec];
+      const resolutions = requested.resolution ? [requested.resolution, requested.resolution.toUpperCase()] : [undefined];
+      for (const durationSec of durations) {
+        for (const resolution of resolutions) {
+          if (matches({ ...snapshot.inputs, durationSec, resolution })) return fingerprint(snapshot, order.take);
+        }
+      }
+    }
   } catch {
     // fail-open: unavailable inputs must not prevent delivery of the original result.
   }
