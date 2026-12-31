@@ -568,7 +568,7 @@ export class WorkflowExecutor {
     return this.activeNodeJobs.has(this.nodeExecutionKey(projectId, canvasId, nodeId));
   }
 
-  mergeClientCanvasNodes(existing: CanvasDocument, incomingNodes: CanvasNode[], historyRestore = false, edges = existing.edges): CanvasNode[] {
+  mergeClientCanvasNodes(existing: CanvasDocument, incomingNodes: CanvasNode[], historyRestore = false, edges?: CanvasDocument['edges']): CanvasNode[] {
     const context = orderSaveContext(existing, incomingNodes, edges);
     return incomingNodes.map((incoming) => {
       const prev = context.existingById.get(incoming.id);

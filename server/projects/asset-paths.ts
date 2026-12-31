@@ -81,6 +81,7 @@ export function storedNodes(nodes: CanvasNode[], projectId?: string): CanvasNode
   const normalize = (ref: AssetRef) => storedAsset(ref, projectId);
   return nodes.map((node) => {
     const data = { ...node.data };
+    if (!data.stale) delete data.staleBaseInputs;
     if (data.inputAssets) data.inputAssets = data.inputAssets.map(normalize);
     if (data.outputAssets) data.outputAssets = data.outputAssets.map(normalize);
     if (data.takeHistory) {

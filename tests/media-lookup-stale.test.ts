@@ -156,7 +156,10 @@ for (const kind of ['image', 'video'] as const) {
   });
 }
 
-for (const kind of ['image', 'video'] as const) for (const count of [1, 2]) for (const client of ['legacy', 'draft']) {
+for (const kind of ['image', 'video'] as const) for (const [client, count] of [
+  ['legacy', 1], ['legacy', 2], ['draft', 1], ['draft', 2],
+  ['one save', 1], ['draft after one save', 2], ['redo', 2], ['unfinished image', 1],
+] as const) {
   test(kind + ' combined Undo via ' + client + ' with batch size ' + count, async t => {
     const f = await setup(t, kind, count);
     const [projectId, canvasId, nodeId] = f.args;
@@ -165,6 +168,9 @@ for (const kind of ['image', 'video'] as const) for (const count of [1, 2]) for 
     const { nodes } = await read();
     nodes.push({ id: 'text', type: 'text', position: nodes[0].position,
       data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
+    const indirect = client === 'unfinished image';
+    if (indirect) nodes.push({ id: 'empty', type: 'image', position: nodes[0].position,
+      data: { nodeType: 'image', label: 'Empty', status: 'idle' } });
     await f.store.updateCanvas(projectId, canvasId, { nodes });
     const generated = await f.submit();
     assert.equal(generated.status, 200, await generated.text());
@@ -194,17 +200,40 @@ for (const kind of ['image', 'video'] as const) for (const count of [1, 2]) for 
       },
     });
     const state = useAppStore.getState();
-    state.connectNodes('text', nodeId);
-    assert.ok(await canvasSaves.flushAll());
-    state.deleteElements([], [state.getActiveCanvas().edges[0].id]);
+    const separate = client === 'legacy' || client === 'draft';
+    if (indirect) {
+      state.connectNodes('empty', nodeId);
+      state.connectNodes('text', 'empty');
+    } else {
+      state.connectNodes('text', nodeId);
+      if (separate) assert.ok(await canvasSaves.flushAll());
+      state.deleteElements([], [state.getActiveCanvas().edges[0].id]);
+    }
     assert.ok(await canvasSaves.flushAll());
     const edited = await read();
     assert.equal(edited.nodes[0].data.stale, true);
-    assert.deepEqual(edited.edges, original.edges);
-    if (client === 'draft') useAppStore.setState({ saveCanvas: async () => {} });
+    const restoredEdges = indirect ? edited.edges.slice(0, 1) : original.edges;
+    if (indirect) {
+      const lookup = structuredClone(edited.nodes);
+      Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+      const saved = f.reopen().mergeClientCanvasNodes(edited, lookup, false, edited.edges);
+      assert.partialDeepStrictEqual(saved[0].data, edited.nodes[0].data);
+    } else {
+      assert.deepEqual(edited.edges, original.edges);
+    }
+    const draft = client === 'draft' || client === 'draft after one save';
+    if (draft) useAppStore.setState({ saveCanvas: async () => {} });
     state.undo();
-    state.undo();
-    if (client === 'draft') {
+    if (!indirect) state.undo();
+    if (client === 'redo') {
+      assert.ok(await canvasSaves.flushAll());
+      state.redo();
+      state.redo();
+      assert.ok(await canvasSaves.flushAll());
+      state.undo();
+      state.undo();
+    }
+    if (draft) {
       // Reopen after Undo updated the local graph but before its PUT.
       const { encodeDraft, decodeDraft } = await server.ssrLoadModule('/src/store/canvasDrafts.ts');
       const draftKey = ['local', f.project.rootDir, projectId, canvasId, 'writer'];
@@ -219,10 +248,30 @@ for (const kind of ['image', 'video'] as const) for (const count of [1, 2]) for 
     const restored = await read();
     useAppStore.setState({ canvases: { [key]: restored } });
     await state.runStaleNodes();
-    assert.deepEqual(saves, [undefined, undefined, undefined]);
+    assert.deepEqual(saves, Array(separate ? 3 : client === 'redo' ? 4 : 2).fill(undefined));
     assert.deepEqual({ requests: f.keys().length, takes: (await read()).nodes[0].data.takeHistory?.length },
       { requests: count, takes: count });
-    assert.deepEqual(restored.edges, original.edges);
+    assert.deepEqual(restored.edges, restoredEdges);
     assert.deepEqual(restored.nodes, original.nodes);
   });
 }
+
+test('regeneration discards the previous warning baseline', async t => {
+  const f = await setup(t, 'image', 1);
+  const [projectId, canvasId] = f.args;
+  const read = () => f.store.getCanvas(projectId, canvasId);
+  assert.equal((await f.submit()).status, 200);
+  const original = await read();
+  const nodes = structuredClone(original.nodes);
+  nodes.push({ id: 'text', type: 'text', position: nodes[0].position,
+    data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
+  const edges = [{ id: 'link', source: 'text', target: nodes[0].id }];
+  nodes[0].data.stale = true;
+  const edited = f.reopen().mergeClientCanvasNodes(original, nodes, false, edges);
+  assert.ok(edited[0].data.staleBaseInputs);
+  await f.store.updateCanvas(projectId, canvasId, { nodes: edited, edges });
+  assert.equal((await f.submit()).status, 200);
+  const regenerated = (await read()).nodes[0].data;
+  assert.equal(regenerated.stale, false);
+  assert.equal(regenerated.staleBaseInputs, undefined);
+});

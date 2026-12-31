@@ -59,8 +59,9 @@ test('retainOrderState preserves intentional empty takeHistory clears', () => {
     id: 'n1',
     type: 'image',
     position: { x: 0, y: 0 },
-    data: { label: 'Image', nodeType: 'image', status: 'idle', takeHistory: [] },
+    data: { label: 'Image', nodeType: 'image', status: 'idle', takeHistory: [], staleBaseInputs: 'old' },
   };
   const next = retainOrderState(cleared, previous, true);
   assert.deepEqual(next.data.takeHistory, []);
+  assert.equal(next.data.staleBaseInputs, undefined);
 });
