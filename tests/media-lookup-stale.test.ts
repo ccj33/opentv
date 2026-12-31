@@ -62,6 +62,23 @@ for (const kind of ['image', 'video'] as const) {
       // Undoing a connection changes inputs even when no node field changes.
       const disconnected = f.reopen().mergeClientCanvasNodes(await read(), edited.nodes, false, []);
       assert.equal(disconnected[0].data.stale, false);
+      // Empty connections and edits supply no inputs. Replacing a populated
+      // connection with an empty one still removes the original input.
+      const previous = await read();
+      const empty: CanvasNode = { ...text, id: 'empty', data: { ...text.data, prompt: '' } };
+      const extra = { id: 'empty-link', source: empty.id, target };
+      const withEmpty = [...edited.nodes, empty];
+      const executor = f.reopen();
+      assert.equal(executor.mergeClientCanvasNodes(previous, withEmpty, false, [extra])[0].data.stale, false);
+      const connected = [...edges, extra];
+      const added = executor.mergeClientCanvasNodes(previous, withEmpty, false, connected);
+      assert.partialDeepStrictEqual(added[0].data, { stale, staleReason, staleSince });
+      for (const [nodeType, patch] of [['text', { prompt: ' ' }], ['image', { seed: 42 }]] as const) {
+        const source = { ...empty, type: nodeType, data: { ...empty.data, nodeType } };
+        const before = { ...previous, nodes: [...previous.nodes, source], edges: connected };
+        const after = [...edited.nodes, { ...source, data: { ...source.data, ...patch } }];
+        assert.partialDeepStrictEqual(executor.mergeClientCanvasNodes(before, after)[0].data, { stale, staleReason, staleSince });
+      }
       const response = await f.app.request(url, { method: 'PUT', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ nodes: edited.nodes, edges, expectedRevision: edited.revision }) });
       assert.equal(response.status, 200, await response.text());
@@ -136,5 +153,76 @@ for (const kind of ['image', 'video'] as const) {
     assert.equal((await response.json() as RunReview).rows[0].state, 'reuse');
     assert.equal(requests, 1);
     assert.deepEqual(f.keys(), []);
+  });
+}
+
+for (const kind of ['image', 'video'] as const) for (const count of [1, 2]) for (const client of ['legacy', 'draft']) {
+  test(kind + ' combined Undo via ' + client + ' with batch size ' + count, async t => {
+    const f = await setup(t, kind, count);
+    const [projectId, canvasId, nodeId] = f.args;
+    const url = f.url.split('/nodes/')[0];
+    const read = () => f.store.getCanvas(projectId, canvasId);
+    const { nodes } = await read();
+    nodes.push({ id: 'text', type: 'text', position: nodes[0].position,
+      data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
+    await f.store.updateCanvas(projectId, canvasId, { nodes });
+    const generated = await f.submit();
+    assert.equal(generated.status, 200, await generated.text());
+    const original = await read();
+    assert.equal(f.keys().length, count);
+    assert.equal(original.nodes[0].data.takeHistory?.length, count);
+    const { useAppStore, canvasSaves, api, server } = await loadCanvasStore(t);
+    const save = api.saveCanvas;
+    api.saveCanvas = (id: string, canvas: CanvasDocument, client: string) => save(id, canvas, client);
+    const headers = { 'content-type': 'application/json' };
+    const send = globalThis.fetch;
+    const saves: unknown[] = [];
+    t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+      if (input !== url) return send(input, init);
+      const result = await f.app.request(url, init);
+      assert.equal(result.status, 200);
+      saves.push(JSON.parse(String(init?.body)).historyRestore);
+      return result;
+    });
+    const key = projectId + ':' + canvasId;
+    useAppStore.setState({
+      activeProjectId: projectId, activeCanvasId: canvasId, canvases: { [key]: original },
+      pushToast: () => {},
+      runWorkflow: async (scope: { nodeIds: string[] }) => {
+        const result = await f.app.request(url + '/run?wait=1', { method: 'POST', headers, body: JSON.stringify(scope) });
+        assert.equal(result.status, 200, await result.text());
+      },
+    });
+    const state = useAppStore.getState();
+    state.connectNodes('text', nodeId);
+    assert.ok(await canvasSaves.flushAll());
+    state.deleteElements([], [state.getActiveCanvas().edges[0].id]);
+    assert.ok(await canvasSaves.flushAll());
+    const edited = await read();
+    assert.equal(edited.nodes[0].data.stale, true);
+    assert.deepEqual(edited.edges, original.edges);
+    if (client === 'draft') useAppStore.setState({ saveCanvas: async () => {} });
+    state.undo();
+    state.undo();
+    if (client === 'draft') {
+      // Reopen after Undo updated the local graph but before its PUT.
+      const { encodeDraft, decodeDraft } = await server.ssrLoadModule('/src/store/canvasDrafts.ts');
+      const draftKey = ['local', f.project.rootDir, projectId, canvasId, 'writer'];
+      const { historyPast, historyFuture } = useAppStore.getState();
+      const payload = encodeDraft(state.getActiveCanvas(), historyPast[key], historyFuture[key], edited);
+      useAppStore.setState({
+        saveCanvas: state.saveCanvas, accountStatus: { signedIn: false }, projects: [f.project], canvases: { [key]: edited },
+      });
+      assert.ok(state.restoreCanvasDraft(draftKey, decodeDraft(draftKey, payload), edited));
+    }
+    assert.ok(await canvasSaves.flushAll());
+    const restored = await read();
+    useAppStore.setState({ canvases: { [key]: restored } });
+    await state.runStaleNodes();
+    assert.deepEqual(saves, [undefined, undefined, undefined]);
+    assert.deepEqual({ requests: f.keys().length, takes: (await read()).nodes[0].data.takeHistory?.length },
+      { requests: count, takes: count });
+    assert.deepEqual(restored.edges, original.edges);
+    assert.deepEqual(restored.nodes, original.nodes);
   });
 }

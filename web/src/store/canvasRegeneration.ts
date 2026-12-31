@@ -1,16 +1,5 @@
-import type { CanvasDocument, CanvasEdge, CanvasNode, CanvasNodeData } from '@shared/types';
-import { markInputsStale } from '@shared/canvas-graph';
-
-// Defaults such as a model, mode or aspect ratio do not supply an upstream result.
-export function hasConnectionContent(data: CanvasNodeData): boolean {
-  if (data.nodeType === 'text' || data.nodeType === 'director' || data.nodeType === 'script') {
-    return Boolean(data.outputText?.trim() || data.prompt?.trim() || data.scriptShots?.length);
-  }
-  if (data.outputAssets?.length || data.inputAssets?.length) return true;
-  const stage = data.stage3d;
-  const camera = stage?.cameras?.find(pin => pin.id === stage.activeCameraId) ?? stage?.cameras?.[0];
-  return Boolean(camera?.lastCapturePath);
-}
+import type { CanvasDocument, CanvasEdge, CanvasNode } from '@shared/types';
+import { hasConnectionContent, markInputsStale } from '@shared/canvas-graph';
 
 // A new visual edge lets a standalone copy follow its new chain. Edges
 // inherited on paste must not make detached shots follow unrelated clips.

@@ -21,7 +21,7 @@ import type { StartupHomePrompt } from '../components/home/homePrompt';
 import { agentDraftScope } from './draftScope';
 import { createUiPreferencesSync } from './uiPreferencesSync';
 import { createStore, useStore, type StoreApi } from 'zustand';
-import { hasConnectionContent, markConnectionChanges, reconnectScriptShots } from './canvasRegeneration';
+import { markConnectionChanges, reconnectScriptShots } from './canvasRegeneration';
 import { completeGroups, includesWholeGroup, normalizeGroups } from '@shared/canvas-groups';
 import type { GroupPlacement, Measurements } from '@shared/group-placement';
 import { canvasPersistence, matchesSavedCanvas } from './canvasPersistence';
@@ -48,6 +48,7 @@ import { readLastAgentSelection, writeLastAgentSelection, type RememberedAgentSe
 import {
   computeAlignedPositions,
   computeNonOverlappingPosition,
+  hasConnectionContent,
   markDownstreamStale,
   STALE_TRIGGER_KEYS,
   type AlignMode,

@@ -232,6 +232,17 @@ export function findDownstreamNodeIds(
   return downstream;
 }
 
+// Defaults such as a model, mode or aspect ratio do not supply an upstream result.
+export function hasConnectionContent(data: CanvasNodeData): boolean {
+  if (data.nodeType === 'text' || data.nodeType === 'director' || data.nodeType === 'script') {
+    return Boolean(data.outputText?.trim() || data.prompt?.trim() || data.scriptShots?.length);
+  }
+  if (data.outputAssets?.length || data.inputAssets?.length) return true;
+  const stage = data.stage3d;
+  const camera = stage?.cameras?.find(pin => pin.id === stage.activeCameraId) ?? stage?.cameras?.[0];
+  return Boolean(camera?.lastCapturePath);
+}
+
 export const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
   'prompt',
   'negativePrompt',
