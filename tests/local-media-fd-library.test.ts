@@ -11,6 +11,8 @@ const run = promisify(execFile);
 const options = { skip: process.platform === 'win32' };
 test('configured library restores originals when the second open exhausts ulimit -n 64', options,
   t => exhaustDescriptors(t, 'restore'));
+test('single-descriptor rollback removes a multi-chunk tail and allows retry', options,
+  t => exhaustDescriptors(t, 'restore-long'));
 test('configured library retains backups if the preference changes during single-descriptor rollback', options,
   t => exhaustDescriptors(t, 'stale'));
 
@@ -26,8 +28,10 @@ test('single-descriptor rollback preserves a mapped edit before the first write'
   t => exhaustDescriptors(t, 'mapped'));
 test('single-descriptor rollback preserves a mapped edit before a short-write retry', mappedOptions,
   t => exhaustDescriptors(t, 'mapped-retry'));
+test('single-descriptor rollback preserves a mapped edit in the scanned tail before truncation', mappedOptions,
+  t => exhaustDescriptors(t, 'mapped-tail'));
 
-async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'edit' | 'mid-read' | 'switch' | 'mapped' | 'mapped-retry') {
+async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'restore-long' | 'stale' | 'edit' | 'mid-read' | 'switch' | 'mapped' | 'mapped-retry' | 'mapped-tail') {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-emfile-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const isolatedHome = join(dir, 'home');
@@ -75,11 +79,12 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
 
     const first = join(libraryDir, 'frame.png');
     const second = join(libraryDir, 'frame-2.png');
-    const original1 = Buffer.alloc(1024 * 1024, 1);
-    const original2 = Buffer.from('library-original-2');
-    const next1 = Buffer.alloc(original1.length, 2);
-    const expected = Buffer.from(next1);
     const cut = 64 * 1024;
+    const tail = mode === 'mapped-tail';
+    const original1 = Buffer.alloc(tail ? cut : 1024 * 1024, 1);
+    const original2 = Buffer.from('library-original-2');
+    const next1 = Buffer.alloc(mode === 'restore-long' ? 3 * 1024 * 1024 : 1024 * 1024, 2);
+    const expected = Buffer.from(next1);
     const next2 = Buffer.from('library-replacement-2');
     await writeFile(first, original1);
     await writeFile(second, original2);
@@ -95,6 +100,22 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     const mapped = mode.startsWith('mapped');
     let editor, lines;
     let scans = 0;
+    async function startEditor() {
+      // Dirty the page without changing its contents before publication records its timestamps.
+      editor = spawn('python3', ['-u', '-c', [
+        'import mmap, sys',
+        'f = open(sys.argv[1], "r+b")',
+        'm = mmap.mmap(f.fileno(), 0, mmap.MAP_SHARED)',
+        'm[70000] = m[70000]',
+        'print("ready")',
+        'sys.stdin.readline()',
+        'm[70000:70004] = b"EDIT"',
+        'print("edited")',
+        'sys.stdin.readline()', // Keep the pipes open under descriptor pressure.
+      ].join('; '), first]);
+      lines = createInterface({ input: editor.stdout })[Symbol.asyncIterator]();
+      assert.equal((await lines.next()).value, 'ready');
+    }
     const realOpen = fs.open;
     const hook = mock.method(fs, 'open', async (target, flags, ...args) => {
       if (target === second && flags === 'r+' && !held.length) {
@@ -105,6 +126,15 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
         }, { code: 'EMFILE' });
       }
       const handle = await realOpen(target, flags, ...args);
+      if (tail && !held.length && target === first && flags === 'r+') {
+        // The page only exists once publication extends the file.
+        const write = handle.write.bind(handle);
+        handle.write = async (...args) => {
+          const result = await write(...args);
+          if (args[3] + result.bytesWritten === next1.length) await startEditor();
+          return result;
+        };
+      }
       if (mode === 'stale' && held.length && target === first && !switched) {
         // Switch after the guarded open checks the preference, with no spare FD.
         await fs.rename(configPath + '.next', configPath);
@@ -160,22 +190,7 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     syncBuiltinESMExports();
     let failure;
     try {
-      if (mapped) {
-        // Dirty the page without changing its contents before publication records its timestamps.
-        editor = spawn('python3', ['-u', '-c', [
-          'import mmap, sys',
-          'f = open(sys.argv[1], "r+b")',
-          'm = mmap.mmap(f.fileno(), 0, mmap.MAP_SHARED)',
-          'm[70000] = m[70000]',
-          'print("ready")',
-          'sys.stdin.readline()',
-          'm[70000:70004] = b"EDIT"',
-          'print("edited")',
-          'sys.stdin.readline()', // Keep the pipes open under descriptor pressure.
-        ].join('; '), first]);
-        lines = createInterface({ input: editor.stdout })[Symbol.asyncIterator]();
-        assert.equal((await lines.next()).value, 'ready');
-      }
+      if (mapped && !tail) await startEditor();
       await assert.rejects(writer.run(() => saveLocalMedia({ model: 'mock', outputs }, first)), error => {
         failure = error;
         return error.code === 'EMFILE';
@@ -190,7 +205,7 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     assert.deepEqual(await readFile(second), original2);
     if (mapped) assert.ok(edited);
     if (mode !== 'mapped') assert.ok(mode === 'stale' ? switched : short);
-    if (mode !== 'restore') {
+    if (!mode.startsWith('restore')) {
       const actual = await readFile(first);
       if (mapped || mode === 'edit' || mode === 'mid-read') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
       assert.equal(actual[cut], next1[cut]);

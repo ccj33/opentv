@@ -208,24 +208,24 @@ async function withExisting(t: string, exp: FileStats, fn: (fd: FileHandle, bak?
 async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, exp: FileStats, sz: number, mis: boolean, app: boolean, rd: ReadFn, onFd: OnFd) {
   const buf = f.buffer;
   const restore = mis ? w : (tr ? ps : Math.min(ps, w));
-  const doTr = !mis && !app && (tr || w > ps);
   const g = (s: FileStats) => guards(f.target, s).beforeRename();
   await onFd(exp, fd => ckBytes(fd, buf.subarray(0, w)));
   if (!tr && !mis) await rd(w, ps, (b, p) => onFd(exp, fd => ckBytes(fd, b, p)));
-  const pending = Buffer.allocUnsafe(Math.min(restore, w, C1));
+  // Dirty MAP_SHARED stores can leave both timestamps unchanged. Recheck each
+  // overwrite or cut in one bounded read. Without locks a writer can still
+  // race the final comparison and the mutation.
+  const pending = Buffer.allocUnsafe(Math.min(w, C1));
+  const compare = async (fd: FileHandle, pos: number, en: number) => {
+    const { bytesRead } = await fd.read(pending, 0, en - pos, pos);
+    if (bytesRead !== en - pos || !pending.subarray(0, bytesRead).equals(buf.subarray(pos, en))) throw new Error(ROLLBACK_CHANGED);
+  };
   let cur = exp;
   await rd(0, restore, (b, p) => onFd(cur, async (fd, check) => {
     const en = Math.min(p + b.length, w);
     if (p < en) await ckBytes(fd, buf.subarray(p, en), p);
     await g(cur);
-    // Dirty MAP_SHARED stores can leave both timestamps unchanged. Recheck the
-    // pending overwrite in one bounded read. Without locks a writer can still
-    // race the final comparison and the write.
     const beforeWrite = async (pos: number) => {
-      if (pos < en) {
-        const { bytesRead } = await fd.read(pending, 0, en - pos, pos);
-        if (bytesRead !== en - pos || !pending.subarray(0, bytesRead).equals(buf.subarray(pos, en))) throw new Error(ROLLBACK_CHANGED);
-      }
+      if (pos < en) await compare(fd, pos, en);
       check();
     };
     await beforeWrite(p);
@@ -245,7 +245,18 @@ async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, 
     if (ps < w) await ckBytes(fd, buf.subarray(ps, w), ps);
     await g(cur);
     check();
-    if (doTr) await fd.truncate(ps);
+    // Restoring a shortened file already grew it back to ps. Only discard
+    // bytes we appended, checking from EOF so no earlier scan goes stale.
+    for (let end = w; end > ps;) {
+      const start = Math.max(ps, end - C1);
+      await compare(fd, start, end);
+      await g(cur);
+      check();
+      await fd.truncate(start);
+      cur = await statOf(fd, big);
+      if (Number(cur.size) !== start) throw new Error(ROLLBACK_CHANGED);
+      end = start;
+    }
     done = await statOf(fd, big);
     if (Number(done.size) !== (app ? sz : ps)) throw new Error('The restored file changed size.');
     await g(done);
