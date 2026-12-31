@@ -212,19 +212,30 @@ async function runRb(f: Dest, ps: number, big: boolean, w: number, tr: boolean, 
   const g = (s: FileStats) => guards(f.target, s).beforeRename();
   await onFd(exp, fd => ckBytes(fd, buf.subarray(0, w)));
   if (!tr && !mis) await rd(w, ps, (b, p) => onFd(exp, fd => ckBytes(fd, b, p)));
+  const pending = Buffer.allocUnsafe(Math.min(restore, w, C1));
   let cur = exp;
   await rd(0, restore, (b, p) => onFd(cur, async (fd, check) => {
     const en = Math.min(p + b.length, w);
     if (p < en) await ckBytes(fd, buf.subarray(p, en), p);
     await g(cur);
-    check();
+    // Dirty MAP_SHARED stores can leave both timestamps unchanged. Recheck the
+    // pending overwrite in one bounded read. Without locks a writer can still
+    // race the final comparison and the write.
+    const beforeWrite = async (pos: number) => {
+      if (pos < en) {
+        const { bytesRead } = await fd.read(pending, 0, en - pos, pos);
+        if (bytesRead !== en - pos || !pending.subarray(0, bytesRead).equals(buf.subarray(pos, en))) throw new Error(ROLLBACK_CHANGED);
+      }
+      check();
+    };
+    await beforeWrite(p);
     await wrBytes(fd, b, p, undefined, async o => {
       const pos = p + o;
       // A writer can change an already verified chunk while we read the rest.
       const before = await fd.stat({ bigint: true });
       if (pos < en) await ckBytes(fd, buf.subarray(pos, en), pos);
       if (Number(before.size) !== Math.max(sz, pos) || !sameStat(before, await fd.stat({ bigint: true }))) throw new Error(ROLLBACK_CHANGED);
-      check();
+      await beforeWrite(pos);
     });
     cur = await statOf(fd, big);
     if (Number(cur.size) !== Math.max(sz, p + b.length)) throw new Error(ROLLBACK_CHANGED);

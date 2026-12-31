@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,7 +21,13 @@ test('single-descriptor rollback preserves edits to bytes already verified after
 test('single-descriptor rollback stops at a short write if the preference changes', options,
   t => exhaustDescriptors(t, 'switch'));
 
-async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'edit' | 'mid-read' | 'switch') {
+const mappedOptions = { skip: process.platform !== 'linux' || spawnSync('python3', ['--version']).status !== 0 };
+test('single-descriptor rollback preserves a mapped edit before the first write', mappedOptions,
+  t => exhaustDescriptors(t, 'mapped'));
+test('single-descriptor rollback preserves a mapped edit before a short-write retry', mappedOptions,
+  t => exhaustDescriptors(t, 'mapped-retry'));
+
+async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'edit' | 'mid-read' | 'switch' | 'mapped' | 'mapped-retry') {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'media library-emfile-')));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const isolatedHome = join(dir, 'home');
@@ -30,6 +36,8 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
   await mkdir(locksDir, { recursive: true });
   const childScript = `
     import assert from 'node:assert/strict';
+    import { spawn } from 'node:child_process';
+    import { createInterface } from 'node:readline';
     import fs from 'node:fs/promises';
     import { syncBuiltinESMExports } from 'node:module';
     import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
@@ -84,6 +92,9 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     let switched = false;
     let short = false;
     let edited = false;
+    const mapped = mode.startsWith('mapped');
+    let editor, lines;
+    let scans = 0;
     const realOpen = fs.open;
     const hook = mock.method(fs, 'open', async (target, flags, ...args) => {
       if (target === second && flags === 'r+' && !held.length) {
@@ -100,19 +111,33 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
         switched = true;
       }
       if (mode !== 'stale' && held.length && target === first && flags === 'r+') {
-        if (mode === 'mid-read') {
+        if (mode === 'mid-read' || mapped) {
           const read = handle.read.bind(handle);
           handle.read = async (buffer, offset, length, position) => {
-            if (short && !edited && position === 3 * cut) {
+            // Skip the initial whole-file check and edit an already scanned page.
+            if (!edited && position === 3 * cut && (mode === 'mapped' ? ++scans === 2 : short)) {
+              if (mapped) {
+                const before = await handle.stat({ bigint: true });
+                editor.stdin.write('go\\n');
+                assert.equal((await lines.next()).value, 'edited');
+                const after = await handle.stat({ bigint: true });
+                assert.equal(after.mtimeNs, before.mtimeNs);
+                assert.equal(after.ctimeNs, before.ctimeNs);
+                const probe = Buffer.alloc(4);
+                await held[0].read(probe, 0, 4, 70000);
+                assert.equal(probe.toString(), 'EDIT');
+              } else {
+                await held[0].write('EDIT', 70000);
+                // Make the timestamp change deterministic even within one filesystem tick.
+                await held[0].utimes(1, 1);
+              }
               edited = true;
-              await held[0].write('EDIT', 70000);
-              // Make the timestamp change deterministic even within one filesystem tick.
-              await held[0].utimes(1, 1);
               expected.write('EDIT', 70000);
             }
             return read(buffer, offset, length, position);
           };
         }
+        if (mode === 'mapped') return handle;
         const write = handle.write.bind(handle);
         handle.write = async (buffer, offset, length, position) => {
           if (short) return write(buffer, offset, length, position);
@@ -135,21 +160,39 @@ async function exhaustDescriptors(t: TestContext, mode: 'restore' | 'stale' | 'e
     syncBuiltinESMExports();
     let failure;
     try {
+      if (mapped) {
+        // Dirty the page without changing its contents before publication records its timestamps.
+        editor = spawn('python3', ['-u', '-c', [
+          'import mmap, sys',
+          'f = open(sys.argv[1], "r+b")',
+          'm = mmap.mmap(f.fileno(), 0, mmap.MAP_SHARED)',
+          'm[70000] = m[70000]',
+          'print("ready")',
+          'sys.stdin.readline()',
+          'm[70000:70004] = b"EDIT"',
+          'print("edited")',
+          'sys.stdin.readline()', // Keep the pipes open under descriptor pressure.
+        ].join('; '), first]);
+        lines = createInterface({ input: editor.stdout })[Symbol.asyncIterator]();
+        assert.equal((await lines.next()).value, 'ready');
+      }
       await assert.rejects(writer.run(() => saveLocalMedia({ model: 'mock', outputs }, first)), error => {
         failure = error;
         return error.code === 'EMFILE';
       });
       assert.ok(held.length);
     } finally {
+      editor?.kill();
       hook.mock.restore();
       syncBuiltinESMExports();
       for (const handle of held) await handle.close();
     }
     assert.deepEqual(await readFile(second), original2);
-    assert.ok(mode === 'stale' ? switched : short);
+    if (mapped) assert.ok(edited);
+    if (mode !== 'mapped') assert.ok(mode === 'stale' ? switched : short);
     if (mode !== 'restore') {
       const actual = await readFile(first);
-      if (mode === 'edit' || mode === 'mid-read') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
+      if (mapped || mode === 'edit' || mode === 'mid-read') assert.equal(actual.toString('ascii', 70000, 70004), 'EDIT');
       assert.equal(actual[cut], next1[cut]);
       assert.deepEqual(actual, expected);
       assert.match(failure.message, /rollback failed.*backups/i);
