@@ -136,7 +136,7 @@ Use OpenTV MCP tools and opentv://skills/short-drama to create a 9:16 cyberpunk 
 
 ### 3. Skill di produzione integrate
 
-Si trovano in [`skills/`](skills/) ed esposte come 5 MCP Resource (più lo stato della tela in tempo reale `opentv://project/current/canvas`):
+Si trovano in [`skills/`](skills/) e sono esposte come 5 MCP Resource (più lo stato della tela in tempo reale `opentv://project/current/canvas`):
 - **`opentv-director`** (`opentv://skills/director`): DAG su tela infinita, lock delle entità e controllo multi-take.
 - **`opentv-short-drama`** (`opentv://skills/short-drama`): ritmo del gancio verticale `9:16` e routing dei modelli a 1/10 del costo.
 - **`opentv-drama-adaptation`** (`opentv://skills/drama-adaptation`) — Segui i passaggi di scomposizione delle scene, sceneggiatura e regia per uno short drama.
@@ -153,7 +153,7 @@ npm run build && npm start   # apri http://127.0.0.1:41730 (`npm run dev` per l'
 ```
 
 Le installazioni dai sorgenti e quelle self-hosted richiedono comunque FFmpeg e FFprobe. Per i link alle piattaforme,
-OpenTV preferisce la propia cache verificata, riusa un yt-dlp locale solo se il suo SHA-256
+OpenTV preferisce la propria cache verificata, riusa un yt-dlp locale solo se il suo SHA-256
 corrisponde alla versione bloccata, oppure scarica quell'eseguibile in
 `node_modules/.cache/opentv` durante `npm install` o `npm ci`. Non serve alcuna installazione
 di sistema. Se gli script sono stati saltati, se solo i manifest sono stati copiati in un layer
@@ -236,9 +236,9 @@ OpenTV include **oltre 210 template video pronti da remixare** (short drama, mot
 
 ## ✨ Perché OpenTV
 
-### 1. Confronto con gli studio SaaS chiusi (LibTV / Higgsfield / OpenArt)
+### 1. Confronto con gli studi SaaS chiusi (LibTV / Higgsfield / OpenArt)
 
-| Dimensione | Studio SaaS chiusi | OpenTV |
+| Dimensione | Studi SaaS chiusi | OpenTV |
 | --- | --- | --- |
 | **Architettura agenti** | Assistente integrato chiuso | **BYOA nativo + 51 strumenti MCP headless** (GPT-6.3 Astra / Codex / Claude Code / DeepSeek DSH) |
 | **Concorrenza** | Code in coda cloud per singolo job (`HTTP 429`) | **Scheduling locale senza limiti** + BYOK multi-provider + lock ottimistici SHA-256 |
@@ -295,7 +295,7 @@ Read assets/scripts/, cast distinct character voices, generate panels with gpt-i
 | Stack / piattaforma | Modelli rappresentativi | Tariffa | Episodio da 60s |
 | --- | --- | --- | --- |
 | **Flagship cloud globali** (rif.) | Artlist / Runway | `~$0.37 – $0.50/s` | `$25 – $50+` |
-| **Studio canvas chiusi** (rif.) | Higgsfield / OpenArt / LibTV | `~$0.12 – $0.265/s` | `$15 – $25+` |
+| **Studi canvas chiusi** (rif.) | Higgsfield / OpenArt / LibTV | `~$0.12 – $0.265/s` | `$15 – $25+` |
 | **Baseline API flagship** | `bytedance/seedance-2.5` | `$0.125/s` | `~$8.50` |
 | **Mix standard OpenTV** | `happywan` · `magi-2` | **`$0.045 – $0.080/s`** | **`~$3.00 – $5.10`** |
 | **Mix OpenTV a 1/10 del costo** | `minimax/h3-developer` · `nano-banana-3` | **`$0.015/s` · `$0.017/img`** | **`~$1.50 – $3.50`** |
@@ -507,7 +507,7 @@ I contributi sono benvenuti su template di drama e annunci ([`server/projects/te
 | **[LiveKit turn-detector](https://huggingface.co/livekit/turn-detector)** | [LiveKit Model License](https://huggingface.co/livekit/turn-detector/blob/main/LICENSE) | OpenSkydive · rilevamento della fine del turno |
 | **[Toonflow-app](https://github.com/HBAI-Ltd/Toonflow-app)** · **[WaooWaoo](https://github.com/waooAI/waoowaoo)** · **[BeefTV](https://github.com/glanderness/BeefTV)** · **[Nomi](https://github.com/aqm857886159/Nomi)** · **[open-ai-canvas](https://github.com/ddcat-ai/open-ai-canvas)** · **[infinite-canvas](https://github.com/basketikun/infinite-canvas)** · **[video-canvas](https://github.com/zaylora/video-canvas)** | Community Ref | Ispirazione per pipeline di drama/comic, UX di tela e storyboard ([`docs/REFERENCES.md`](docs/REFERENCES.md)) |
 | **[Freefall](https://github.com/walidboulanouar/freefall)** | MIT · Community Ref | Design di voce e controllo dello schermo di OpenSkydive ([`docs/REFERENCES.md`](docs/REFERENCES.md)) |
-| **Creatori dei template della community** | Autori originali | Attribuzione a creatori, studio e canali originali presenti nel catalogo dei template, più richieste di correzione o rimozione ([`docs/TEMPLATE_CREDITS.md`](docs/TEMPLATE_CREDITS.md)) |
+| **Creatori dei template della community** | Autori originali | Attribuzione a creatori, studi e canali originali presenti nel catalogo dei template, più richieste di correzione o rimozione ([`docs/TEMPLATE_CREDITS.md`](docs/TEMPLATE_CREDITS.md)) |
 
 ## Contributori
 
