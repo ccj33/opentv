@@ -10,8 +10,7 @@ type Draft = Pick<VideoOrder, 'canvasId' | 'nodeId' | 'inputKey' | 'imageInputs'
 const sameScope = (a: Scope, b: Scope) => a.accountHash === b.accountHash && a.workspaceId === b.workspaceId;
 
 export function videoBatchRun(last: VideoOrder | undefined, total: number, inputs: Parameters<typeof fingerprint>[0] | undefined,
-  replaces?: string, resume?: VideoOrder) {
-  const inputFingerprint = inputs ? fingerprint(inputs) : randomUUID();
+  replaces?: string, resume?: VideoOrder, inputFingerprint = inputs ? fingerprint(inputs) : randomUUID()) {
   if (last?.supersededBy) last = undefined;
   const prior = resume ?? last;
   if (prior?.batch && prior.status === 'failed' && prior.actualCostUsd) throw new Error('Check the charge on the node.');
