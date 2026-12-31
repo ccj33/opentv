@@ -6,6 +6,7 @@ import { MediaNodeBusyError, VideoPendingError } from '../providers/errors.ts';
 import type { ProviderGatewayLike } from './executor.ts';
 import type { AssetRef, CanvasDocument, CanvasNode, CanvasNodeData, NodeTake, VideoOrder, WorkflowJob } from '../../shared/types.ts';
 import { emitEvent } from '../events.ts';
+import { changedSettings } from './node-status.ts';
 import { ffmpegMedia } from '../media/ffmpeg.ts';
 import { toAssetRef } from '../projects/asset-paths.ts';
 import type { ProjectStore } from '../projects/store.ts';
@@ -99,12 +100,14 @@ export function restoredVideoPatch(data: CanvasNodeData, order: VideoOrder,
     ...(index < 0 && history.length > 0 && data.activeTakeIndex === undefined && { activeTakeIndex: history.length - 1 }),
   };
   const { durationSec, resolution } = order.take;
+  const stale = changedSettings(data, order.take);
   return {
-    ...(!order.compatible?.protocol.endsWith('-upscale') && durationSec !== undefined ? { durationSec } : {}),
-    ...(resolution !== undefined ? { resolution } : {}),
+    ...(data.durationSec === undefined && !order.compatible?.protocol.endsWith('-upscale') && durationSec !== undefined ? { durationSec } : {}),
+    ...(data.resolution === undefined && resolution !== undefined ? { resolution } : {}),
     outputAssets,
     takeHistory, activeTakeIndex: index < 0 ? history.length : index, lastCostUsd: order.take.costUsd,
-    videoOrderCheck: undefined, errorMessage: undefined, stale: false, staleReason: undefined, staleSince: undefined,
+    videoOrderCheck: undefined, errorMessage: undefined, stale,
+    ...(!stale && { staleReason: undefined, staleSince: undefined }),
   };
 }
 

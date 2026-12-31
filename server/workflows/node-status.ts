@@ -1,17 +1,23 @@
-import type { CanvasNode, CanvasNodeData, NodeStatus, WorkflowJob } from '../../shared/types.ts';
+import type { CanvasNode, CanvasNodeData, NodeStatus, NodeTake, WorkflowJob } from '../../shared/types.ts';
+
+export function changedSettings(data: CanvasNodeData, take: NodeTake) {
+  if (data.resolution !== undefined && take.resolution !== undefined && data.resolution !== take.resolution) return true;
+  return data.nodeType === 'video' && data.mode !== 'upscale' && data.durationSec !== undefined &&
+    take.durationSec !== undefined && data.durationSec !== take.durationSec;
+}
 
 export const transientExecutionKeys = new Set([
   'status', 'lastJobId', 'videoOrderCheck', 'lastDurationMs', 'errorMessage', 'errorCode', 'rejectedImage', 'batchWarning',
   'stale', 'staleReason', 'staleSince',
 ]);
 
-function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) {
+function matchingMediaTake(previous: CanvasNodeData, incoming: CanvasNodeData) {
   const selected = previous.takeHistory?.at(previous.activeTakeIndex ?? -1);
   const outputs = previous.outputAssets ?? [];
   return selected && previous.lastJobId === incoming.lastJobId &&
     selected.id === incoming.takeHistory?.at(incoming.activeTakeIndex ?? -1)?.id &&
     outputs.length === (incoming.outputAssets?.length ?? 0) &&
-    outputs.every((asset, index) => asset.id === incoming.outputAssets?.[index]?.id);
+    outputs.every((asset, index) => asset.id === incoming.outputAssets?.[index]?.id) ? selected : undefined;
 }
 
 export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData, mediaBatches: boolean, historyRestore = false) {
@@ -28,10 +34,11 @@ export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData,
     ? { takeHistory: history, activeTakeIndex: data.activeTakeIndex ?? sent.length - 1 }
     : undefined;
   // A lookup in an older renderer can write running, error or completed for the same selection.
-  if (settledMedia && sameMediaSelection(previous, data)) {
-    // Legacy Undo restores the settled order fields. Only protect a cleared
-    // warning when the save carries a lookup update or predates its delivery.
-    const lookup = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode || restored;
+  const selected = settledMedia && matchingMediaTake(previous, data);
+  if (selected) {
+    // Even a settled lookup can clear the warning while keeping an edited spec.
+    const lookup = data.status !== status || data.errorMessage !== errorMessage || data.errorCode !== errorCode || restored ||
+      changedSettings(data, selected);
     return { ...incoming, data: { ...data, status, errorMessage, errorCode, batchWarning, videoOrderCheck,
       ...(previous.stale && !data.stale && !historyRestore && lookup && {
         stale: true, staleReason: previous.staleReason, staleSince: previous.staleSince,

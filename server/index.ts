@@ -85,7 +85,7 @@ import {
   inspectLocalAgent,
   saveCustomAgent,
 } from './agents/discovery.ts';
-import { confirmRun, reviewRun } from './workflows/run-review.ts';
+import { clearRevertedSettings, confirmRun, reviewRun } from './workflows/run-review.ts';
 import type { RunConfirmation } from '../shared/run-review.ts';
 import { type ExpectedVideoSpecs, parseWorkflowScope } from '../shared/workflow-scope.ts';
 import { validFirstTurn, type CreateSessionInput, type UpdateAgentSessionPatch } from '../shared/agent-session-utils.ts';
@@ -1103,8 +1103,8 @@ export async function createServer(
     const { canvas } = await store.mutateCanvas(
       projectId,
       canvasId,
-      (existing) => ({
-        patch: {
+      async (existing) => {
+        const patch = {
           ...(body.name !== undefined ? { name: body.name } : {}),
           ...(body.nodes !== undefined
             ? { nodes: executor.mergeClientCanvasNodes(existing, body.nodes, body.historyRestore === true) }
@@ -1112,12 +1112,12 @@ export async function createServer(
           ...(body.edges !== undefined ? { edges: body.edges } : {}),
           ...(body.groups !== undefined ? { groups: body.groups } : {}),
           ...(body.viewport !== undefined ? { viewport: body.viewport } : {}),
-          ...(body.consistencyLock !== undefined
-            ? { consistencyLock: body.consistencyLock }
-            : {}),
-        },
-        meta: undefined,
-      }),
+          ...(body.consistencyLock !== undefined ? { consistencyLock: body.consistencyLock } : {}),
+        };
+        if (patch.nodes && body.historyRestore !== true) await clearRevertedSettings(
+          store, existing, { ...existing, ...patch }, id => canReadProject(c, id));
+        return { patch, meta: undefined };
+      },
       { expectedRevision, preserveLipsyncConflicts: body.preserveLipsyncConflicts === true },
     );
     emitEvent({
