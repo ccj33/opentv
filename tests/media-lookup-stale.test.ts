@@ -174,6 +174,9 @@ for (const kind of ['image', 'video'] as const) {
 for (const kind of ['image', 'video'] as const) for (const [client, count] of [
   ['legacy', 1], ['legacy', 2], ['draft', 1], ['draft', 2],
   ['shared save', 1], ['shared save', 2], ['draft shared save', 1], ['draft shared save', 2],
+  ['shared save', 4], ['draft shared save', 4],
+  ['undo all shared save', 1], ['undo all shared save', 2], ['undo all shared save', 4],
+  ['draft undo all shared save', 1], ['draft undo all shared save', 2], ['draft undo all shared save', 4],
   ['one save', 1], ['draft after one save', 2], ['redo', 2], ['unfinished image', 1],
 ] as const) {
   test(kind + ' combined Undo via ' + client + ' with batch size ' + count, async t => {
@@ -232,7 +235,8 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
     assert.ok(await canvasSaves.flushAll());
     const edited = await read();
     assert.equal(edited.nodes[0].data.stale, true);
-    const restoredEdges = indirect ? edited.edges.slice(0, 1) : edited.edges;
+    const undoAll = client.includes('undo all');
+    const restoredEdges = undoAll ? original.edges : indirect ? edited.edges.slice(0, 1) : edited.edges;
     if (indirect) {
       const lookup = structuredClone(edited.nodes);
       Object.assign(lookup[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
@@ -247,6 +251,7 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
     if (draft) useAppStore.setState({ saveCanvas: async () => {} });
     state.undo();
     if (!indirect) state.undo();
+    if (undoAll) state.undo();
     if (client === 'redo') {
       assert.ok(await canvasSaves.flushAll());
       state.redo();
@@ -278,22 +283,47 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
   });
 }
 
-test('regeneration discards the previous warning baseline', async t => {
+test('real edits survive a settled lookup and regeneration discards the warning baseline', async t => {
   const f = await setup(t, 'image', 1);
-  const [projectId, canvasId] = f.args;
+  const [projectId, canvasId, target] = f.args;
   const read = () => f.store.getCanvas(projectId, canvasId);
+  const { useAppStore } = await loadCanvasStore(t);
+  const key = projectId + ':' + canvasId;
+  useAppStore.setState({ activeProjectId: projectId, activeCanvasId: canvasId, pushToast: () => {},
+    runWorkflow: async ({ nodeIds }: { nodeIds: string[] }) => {
+      assert.ok(nodeIds.includes(target));
+      assert.equal((await f.submit()).status, 200);
+    } });
   assert.equal((await f.submit()).status, 200);
-  const original = await read();
-  const nodes = structuredClone(original.nodes);
-  nodes.push({ id: 'text', type: 'text', position: nodes[0].position,
-    data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: 'upstream' } });
-  const edges = [{ id: 'link', source: 'text', target: nodes[0].id }];
-  nodes[0].data.stale = true;
-  const edited = f.reopen().mergeClientCanvasNodes(original, nodes, false, edges);
-  assert.ok(edited[0].data.staleBaseInputs);
-  await f.store.updateCanvas(projectId, canvasId, { nodes: edited, edges });
-  assert.equal((await f.submit()).status, 200);
-  const regenerated = (await read()).nodes[0].data;
-  assert.equal(regenerated.stale, false);
-  assert.equal(regenerated.staleBaseInputs, undefined);
+  const { nodes } = await read();
+  for (const id of ['text', 'replacement']) nodes.push({ id, type: 'text', position: nodes[0].position,
+    data: { nodeType: 'text', label: 'Source', status: 'idle', prompt: id } });
+  await f.store.updateCanvas(projectId, canvasId, { nodes });
+  for (const edit of ['add', 'source', 'replace', 'remove', 'prompt', 'settings']) {
+    const original = await read();
+    const { nodes, edges } = structuredClone(original);
+    if (edit === 'add') edges.push({ id: 'link', source: 'text', target });
+    if (edit === 'source') nodes[1].data.prompt = 'changed';
+    if (edit === 'replace') edges[0].source = 'replacement';
+    if (edit === 'remove') edges.pop();
+    if (edit === 'prompt') nodes[0].data.prompt = 'edited';
+    if (edit === 'settings') nodes[0].data.seed = 42;
+    const warning = { stale: true, staleReason: 'changed', staleSince: '2026-01-01T00:00:00.000Z' };
+    Object.assign(nodes[0].data, warning);
+    const edited = f.reopen().mergeClientCanvasNodes(original, nodes, false, edges);
+    assert.ok(edited[0].data.staleBaseInputs);
+    Object.assign(nodes[0].data, { stale: false, staleReason: undefined, staleSince: undefined });
+    const lookup = f.reopen().mergeClientCanvasNodes({ ...original, nodes: edited, edges }, nodes, false, edges);
+    await f.store.updateCanvas(projectId, canvasId, { nodes: lookup, edges });
+    const reopened = await read();
+    assert.partialDeepStrictEqual(reopened.nodes[0].data, warning, edit);
+    useAppStore.setState({ canvases: { [key]: reopened } });
+    const count = f.keys().length;
+    await useAppStore.getState().runStaleNodes();
+    const regenerated = (await read()).nodes[0].data;
+    assert.equal(f.keys().length, count + 1, edit);
+    assert.equal(regenerated.takeHistory?.length, count + 1, edit);
+    assert.equal(regenerated.stale, false);
+    assert.equal(regenerated.staleBaseInputs, undefined);
+  }
 });

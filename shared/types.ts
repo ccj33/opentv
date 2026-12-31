@@ -407,7 +407,8 @@ export interface CanvasNodeData extends Record<string, unknown> {
   activeTakeIndex?: number;
   stale?: boolean;
   staleReason?: string;
-  staleSince?: string; staleBaseInputs?: string;
+  staleSince?: string;
+  staleBaseInputs?: string | Record<string, string>;
   speakerVoice?: string;
   voiceSource?: 'selected' | 'default' | 'unconfirmed' | 'built-in';
   previousVoice?: {

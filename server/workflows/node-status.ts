@@ -26,13 +26,12 @@ function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], connections?: (ta
     return incoming.get(target) ?? [];
   }
   const routing = connections ?? links;
-  function digest(id: string) {
+  function branchInputs(root: string, selected: string, branches: Set<string>) {
     const inputs: unknown[] = [];
-    const ids = new Set([id]);
+    const ids = new Set([root]);
     for (const target of ids) {
       const data = byId.get(target)!.data;
-      // Traverse empty nodes without counting their own settings.
-      if (target === id || hasConnectionContent(data)) {
+      if (target === selected || hasConnectionContent(data)) {
         inputs.push([target, ...STALE_TRIGGER_KEYS.map(key => data[key])]);
       }
       for (const edge of links(target)) {
@@ -41,16 +40,36 @@ function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], connections?: (ta
         ids.add(edge.source);
         inputs.push([edge.id, edge.source, target, edge.sourceHandle, edge.targetHandle]);
       }
-      // Connecting an unfinished source is clean. Follow the incoming canvas's
-      // empty links in both snapshots so only edits behind them count.
+      // Compare the same unfinished routes even when their connection
+      // and an edit behind them share the first autosave.
       for (const edge of routing(target)) {
         const source = byId.get(edge.source);
-        if (source && !hasConnectionContent(source.data)) ids.add(edge.source);
+        if (source && !hasConnectionContent(source.data)) branches.add(edge.source);
       }
     }
     return hash('sha256', JSON.stringify(inputs));
   }
+  // Each unfinished node starts an optional branch. Its own settings and
+  // connection supply no input, but populated inputs behind it still matter.
+  function digest(id: string) {
+    const branches = new Set<string>();
+    const selected = branchInputs(id, id, branches);
+    if (!branches.size) return selected;
+    const inputs: Record<string, string> = { selected };
+    for (const root of branches) inputs[hash('sha256', root)] = branchInputs(root, id, branches);
+    return inputs;
+  }
   return { byId, digest, links };
+}
+
+// The selected take always needs the same populated inputs. Compare inputs
+// behind unfinished nodes only while those branches are connected in both.
+function sameInputs(before: CanvasNodeData['staleBaseInputs'], after: string | Record<string, string>) {
+  if (!before) return false;
+  const base = typeof before === 'string' ? { selected: before } : before;
+  if (typeof after === 'string') return base.selected === after;
+  return base.selected === after.selected &&
+    Object.entries(after).every(([key, digest]) => !(key in base) || base[key] === digest);
 }
 
 export function orderSaveContext(existing: CanvasDocument, nodes: CanvasNode[], edges?: CanvasEdge[]) {
@@ -84,10 +103,10 @@ export function retainOrderState(incoming: CanvasNode, previous: CanvasNodeData,
       // A lookup may change status or lag behind recovered history while
       // carrying edits. Returning to the clean inputs still proves Undo.
       const after = context.after(id);
-      keep = after !== base && (orderChanged || !!restored || context.before(id) === after);
+      keep = !sameInputs(base, after) && (orderChanged || !!restored || sameInputs(context.before(id), after));
     } else if (context && !stale && data.stale) {
       const before = context.before(id);
-      if (context.edges || before !== context.after(id)) base = before;
+      if (context.edges || !sameInputs(before, context.after(id))) base = before;
     }
     order = { status, errorMessage, errorCode,
       staleBaseInputs: data.stale || keep ? base : undefined,
