@@ -177,6 +177,7 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
   ['shared save', 4], ['draft shared save', 4],
   ['undo all shared save', 1], ['undo all shared save', 2], ['undo all shared save', 4],
   ['draft undo all shared save', 1], ['draft undo all shared save', 2], ['draft undo all shared save', 4],
+  ['new links shared save', 1], ['draft new links shared save', 2],
   ['one save', 1], ['draft after one save', 2], ['redo', 2], ['unfinished image', 1],
 ] as const) {
   test(kind + ' combined Undo via ' + client + ' with batch size ' + count, async t => {
@@ -192,7 +193,7 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
     if (shared) nodes.push({ ...nodes[1], id: 'second' });
     if (indirect || shared) nodes.push({ id: 'empty', type: 'image', position: nodes[0].position,
       data: { nodeType: 'image', label: 'Empty', status: 'idle' } });
-    const edges = shared ? [{ id: 'input', source: 'text', target: 'empty' }] : [];
+    const edges = shared && !client.includes('new links') ? [{ id: 'input', source: 'text', target: 'empty' }] : [];
     await f.store.updateCanvas(projectId, canvasId, { nodes, edges });
     const generated = await f.submit();
     assert.equal(generated.status, 200, await generated.text());
@@ -227,6 +228,7 @@ for (const kind of ['image', 'video'] as const) for (const [client, count] of [
       state.connectNodes('empty', nodeId);
       state.connectNodes('text', 'empty');
     } else {
+      if (client.includes('new links')) state.connectNodes('text', 'empty');
       if (shared) state.connectNodes('empty', nodeId);
       state.connectNodes(shared ? 'second' : 'text', nodeId);
       if (separate) assert.ok(await canvasSaves.flushAll());

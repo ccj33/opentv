@@ -67,11 +67,11 @@ test('retainOrderState preserves intentional empty takeHistory clears', () => {
   assert.equal(next.data.staleBaseInputs, undefined);
 });
 
-test('legacy autosaves preserve clean Undo and Redo snapshots through three connection edits', () => {
+function connectionHistory(kind: 'image' | 'video') {
   const selected = take('selected');
   const position = { x: 0, y: 0 };
-  const result: CanvasNode = { id: 'result', type: 'video', position, data: {
-    nodeType: 'video', label: 'Result', status: 'completed', takeHistory: [selected], outputAssets: selected.outputAssets,
+  const result: CanvasNode = { id: 'result', type: kind, position, data: {
+    nodeType: kind, label: 'Result', status: 'completed', takeHistory: [selected], outputAssets: selected.outputAssets,
   } };
   const pending: CanvasNode = { id: 'pending', type: 'image', position,
     data: { nodeType: 'image', label: 'Pending', status: 'idle' } };
@@ -82,6 +82,44 @@ test('legacy autosaves preserve clean Undo and Redo snapshots through three conn
   const initial: CanvasDocument = { id: 'canvas', projectId: 'project', name: '', createdAt: '', updatedAt: '',
     nodes: [result, pending, ...sources], edges: [] };
 
+  function edit(before: CanvasDocument, link: typeof links[number]) {
+    const remove = before.edges.includes(link);
+    const edges = remove ? before.edges.filter(edge => edge !== link) : [...before.edges, link];
+    const nodes = link.source === pending.id ? before.nodes
+      : markInputsStale(before.nodes, edges, [link.target], 'changed', 'now').nodes;
+    return { ...before, nodes, edges };
+  }
+  return { initial, links, edit };
+}
+
+for (const kind of ['image', 'video'] as const) {
+  test(kind + ' shorter-history lookups preserve warnings through new unfinished branches', () => {
+    const { initial, links: [route, , second, ancestor], edit } = connectionHistory(kind);
+    for (const created of [false, true]) {
+      const start = created ? { ...initial, nodes: initial.nodes.filter(node => node.id !== route.source) } : initial;
+      for (const edits of [[route, ancestor], [route, ancestor, second]]) {
+        const changed = edits.reduce(edit, initial);
+        const { nodes, edges } = changed;
+        const saved = retainOrderState(nodes[0], start.nodes[0].data, true, false, orderSaveContext(start, nodes, edges));
+        const takeHistory = [...saved.data.takeHistory!, take('recovered')];
+        const previous = { ...saved.data, activeTakeIndex: 0, takeHistory };
+        const recovered = { ...changed, nodes: [{ ...saved, data: previous }, ...nodes.slice(1)] };
+        for (const patch of [{}, { status: 'running' }, { status: 'error' }, { errorMessage: 'failed' },
+          { errorCode: 'rate_limited' }, { label: 'renamed' }, { prompt: 'concurrent' }] as const) {
+          const lookup = { ...initial.nodes[0], data: { ...initial.nodes[0].data, stale: false, ...patch } };
+          const context = orderSaveContext(recovered, [lookup, ...nodes.slice(1)], edges);
+          const { data } = retainOrderState(lookup, previous, true, false, context);
+          assert.partialDeepStrictEqual(data, {
+            stale: true, staleReason: 'changed', staleSince: 'now', takeHistory, activeTakeIndex: 0,
+          }, JSON.stringify({ created, edits: edits.length, patch }));
+        }
+      }
+    }
+  });
+}
+
+for (const kind of ['image', 'video'] as const) test(kind + ' legacy autosaves preserve clean Undo and Redo snapshots', () => {
+  const { initial, links, edit } = connectionHistory(kind);
   // Any cursor is reachable by grouped Undo/Redo. Close over saves at every
   // cursor until repeating the cycle can't produce a new stored warning.
   function explore(history: CanvasDocument[], stored: CanvasDocument, path: string, depth: number) {
@@ -100,16 +138,25 @@ test('legacy autosaves preserve clean Undo and Redo snapshots through three conn
         saved.set({ ...snapshot, nodes: [merged, ...nodes.slice(1)] }, trace);
       }
     }
-    if (depth === 3) return;
+    if (depth === 4) return;
+    if (depth === 3) {
+      // Also disconnect a populated source after building an unfinished
+      // branch in either order. The first three links can share one save.
+      const last = history.at(-1)!;
+      const [route, , , ancestor] = links;
+      if (history[0].edges.length || last.edges.length !== 3 ||
+          !last.edges.includes(route) || !last.edges.includes(ancestor)) return;
+      const source = last.edges.find(edge => edge !== route && edge !== ancestor)!;
+      const next = [...history, edit(last, source)];
+      for (const [previous, steps] of saved) explore(next, previous, steps + ' -' + source.id, depth + 1);
+      return;
+    }
     for (const [cursor, before] of history.entries()) {
       for (const link of links) {
         const remove = before.edges.includes(link);
-        const edges = remove ? before.edges.filter(edge => edge !== link) : [...before.edges, link];
-        const nodes = link.source === pending.id ? before.nodes
-          : markInputsStale(before.nodes, edges, [link.target], 'changed', 'now').nodes;
-        const next = [...history.slice(0, cursor + 1), { ...before, nodes, edges }];
-        const edit = ' ' + (remove ? '-' : '+') + link.id + '@' + cursor;
-        for (const [previous, steps] of saved) explore(next, previous, steps + edit, depth + 1);
+        const next = [...history.slice(0, cursor + 1), edit(before, link)];
+        const step = ' ' + (remove ? '-' : '+') + link.id + '@' + cursor;
+        for (const [previous, steps] of saved) explore(next, previous, steps + step, depth + 1);
       }
     }
   }

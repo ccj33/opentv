@@ -1,3 +1,4 @@
+import type { StaleState } from './canvas-graph.ts';
 import type { CanvasGraph } from './canvas-groups.ts';
 import type { ModelPricing } from './model-pricing.ts';
 import type { AssetRef } from './asset-types.ts';
@@ -346,7 +347,7 @@ export interface AdaptProductionSettings {
   burnSubtitles: boolean;
 }
 
-export interface CanvasNodeData extends Record<string, unknown> {
+export interface CanvasNodeData extends Record<string, unknown>, StaleState {
   label: string;
   nodeType: NodeType;
   status: NodeStatus;
@@ -405,10 +406,6 @@ export interface CanvasNodeData extends Record<string, unknown> {
   autoCreateWorkflow?: boolean;
   takeHistory?: NodeTake[];
   activeTakeIndex?: number;
-  stale?: boolean;
-  staleReason?: string;
-  staleSince?: string;
-  staleBaseInputs?: string | Record<string, string>;
   speakerVoice?: string;
   voiceSource?: 'selected' | 'default' | 'unconfirmed' | 'built-in';
   previousVoice?: {

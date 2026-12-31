@@ -18,24 +18,36 @@ function sameMediaSelection(previous: CanvasNodeData, incoming: CanvasNodeData) 
 
 // Compare only the selected node and its populated upstream inputs. Keep
 // this transient history marker separate from the provider's run fingerprint.
-function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], connections?: (target: string) => CanvasEdge[]) {
+function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], next?: {
+  links: (target: string) => CanvasEdge[];
+  added: Map<string, number>;
+  byId: Map<string, CanvasNode>;
+}) {
   const byId = new Map(nodes.map(node => [node.id, node]));
   let incoming: Map<string, CanvasEdge[]> | undefined;
   function links(target: string) {
     incoming ??= Map.groupBy(edges, edge => edge.target);
     return incoming.get(target) ?? [];
   }
-  const routing = connections ?? links;
-  function branchInputs(root: string, selected: string, branches: Set<string>) {
+  const routing = next?.links ?? links;
+  const node = (id: string) => byId.get(id) ?? next?.byId.get(id);
+  // The editor appends edges in edit order. A newly connected unfinished
+  // branch was clean with the inputs it had when it reached the result.
+  function inputsAtConnection(target: string, index?: number) {
+    if (!next || index === undefined) return links(target);
+    const earlier = next.links(target).filter(edge => (next.added.get(edge.id) ?? Infinity) < index);
+    return earlier.length ? [...links(target), ...earlier] : links(target);
+  }
+  function branchInputs(root: string, selected: string, branches: Map<string, number | undefined>) {
     const inputs: unknown[] = [];
     const ids = new Set([root]);
     for (const target of ids) {
-      const data = byId.get(target)!.data;
-      if (target === selected || hasConnectionContent(data)) {
+      const data = node(target)?.data;
+      if (data && (target === selected || hasConnectionContent(data))) {
         inputs.push([target, ...STALE_TRIGGER_KEYS.map(key => data[key])]);
       }
-      for (const edge of links(target)) {
-        const source = byId.get(edge.source);
+      for (const edge of inputsAtConnection(target, branches.get(target))) {
+        const source = node(edge.source);
         if (!source || !hasConnectionContent(source.data)) continue;
         ids.add(edge.source);
         inputs.push([edge.id, edge.source, target, edge.sourceHandle, edge.targetHandle]);
@@ -43,8 +55,11 @@ function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], connections?: (ta
       // Compare the same unfinished routes even when their connection
       // and an edit behind them share the first autosave.
       for (const edge of routing(target)) {
-        const source = byId.get(edge.source);
-        if (source && !hasConnectionContent(source.data)) branches.add(edge.source);
+        const source = node(edge.source);
+        // A branch created in this save still needs a baseline.
+        if (source && !hasConnectionContent(source.data) && !branches.has(edge.source)) {
+          branches.set(edge.source, next?.added.get(edge.id));
+        }
       }
     }
     return hash('sha256', JSON.stringify(inputs));
@@ -52,11 +67,11 @@ function orderInputs(nodes: CanvasNode[], edges: CanvasEdge[], connections?: (ta
   // Each unfinished node starts an optional branch. Its own settings and
   // connection supply no input, but populated inputs behind it still matter.
   function digest(id: string) {
-    const branches = new Set<string>();
+    const branches = new Map<string, number | undefined>();
     const selected = branchInputs(id, id, branches);
     if (!branches.size) return selected;
     const inputs: Record<string, string> = { selected };
-    for (const root of branches) inputs[hash('sha256', root)] = branchInputs(root, id, branches);
+    for (const root of branches.keys()) inputs[hash('sha256', root)] = branchInputs(root, id, branches);
     return inputs;
   }
   return { byId, digest, links };
@@ -74,7 +89,9 @@ function sameInputs(before: CanvasNodeData['staleBaseInputs'], after: string | R
 
 export function orderSaveContext(existing: CanvasDocument, nodes: CanvasNode[], edges?: CanvasEdge[]) {
   const after = orderInputs(nodes, edges ?? existing.edges);
-  const before = orderInputs(existing.nodes, existing.edges, after.links);
+  const added = new Map(edges?.map((edge, index) => [edge.id, index]));
+  for (const edge of existing.edges) added.delete(edge.id);
+  const before = orderInputs(existing.nodes, existing.edges, { ...after, added });
   return { edges, existingById: before.byId, before: before.digest, after: after.digest };
 }
 

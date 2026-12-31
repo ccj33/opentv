@@ -243,6 +243,13 @@ export function hasConnectionContent(data: CanvasNodeData): boolean {
   return Boolean(camera?.lastCapturePath);
 }
 
+export interface StaleState {
+  stale?: boolean;
+  staleReason?: string;
+  staleSince?: string;
+  staleBaseInputs?: string | Record<string, string>;
+}
+
 export const STALE_TRIGGER_KEYS: ReadonlyArray<keyof CanvasNodeData> = [
   'prompt',
   'negativePrompt',
